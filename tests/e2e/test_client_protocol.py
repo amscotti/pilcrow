@@ -204,7 +204,7 @@ def test_child_env_preserves_explicit_xauthority(
     assert env["XAUTHORITY"] == str(custom_auth)
 
 
-@pytest.mark.parametrize("initial_value", [None, ""])
+@pytest.mark.parametrize("initial_value", [None, "", "   "])
 def test_child_env_forwards_host_xauthority_on_linux(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, initial_value: str | None
 ) -> None:
@@ -226,11 +226,95 @@ def test_child_env_forwards_host_xauthority_on_linux(
     assert env["XAUTHORITY"] == str(host_auth)
 
 
-def test_child_env_omits_xauthority_when_host_file_is_missing(
+def test_child_env_resolves_relative_host_home_for_xauthority(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     host_home = tmp_path / "host-home"
     host_home.mkdir()
+    host_auth = host_home / ".Xauthority"
+    host_auth.write_bytes(b"cookie")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", "host-home")
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert env["XAUTHORITY"] == str(host_auth)
+
+
+def test_child_env_omits_xauthority_on_is_file_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    host_auth = host_home / ".Xauthority"
+    host_auth.write_bytes(b"cookie")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+
+    real_is_file = Path.is_file
+
+    def raising_is_file(self: Path) -> bool:
+        if self == host_auth:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", raising_is_file)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert "XAUTHORITY" not in env
+
+
+@pytest.mark.parametrize("initial_value", [None, "   "])
+def test_child_env_omits_xauthority_when_host_file_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, initial_value: str | None
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(host_home))
+    if initial_value is None:
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+    else:
+        monkeypatch.setenv("XAUTHORITY", initial_value)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert "XAUTHORITY" not in env
+
+
+@pytest.mark.parametrize("home_value", [None, "", "   "])
+def test_child_env_omits_xauthority_when_host_home_is_unset_or_blank(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home_value: str | None
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    if home_value is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", home_value)
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert "XAUTHORITY" not in env
+
+
+def test_child_env_omits_xauthority_when_path_is_a_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-home"
+    (host_home / ".Xauthority").mkdir(parents=True)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("HOME", str(host_home))
     monkeypatch.delenv("XAUTHORITY", raising=False)
@@ -242,13 +326,14 @@ def test_child_env_omits_xauthority_when_host_file_is_missing(
     assert "XAUTHORITY" not in env
 
 
+@pytest.mark.parametrize("platform_name", ["darwin", "win32"])
 def test_child_env_does_not_synthesize_xauthority_off_linux(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform_name: str
 ) -> None:
     host_home = tmp_path / "host-home"
     host_home.mkdir()
     (host_home / ".Xauthority").write_bytes(b"cookie")
-    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", platform_name)
     monkeypatch.setenv("HOME", str(host_home))
     monkeypatch.delenv("XAUTHORITY", raising=False)
 

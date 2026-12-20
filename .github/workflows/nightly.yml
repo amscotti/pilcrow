@@ -87,23 +87,29 @@ jobs:
           set -euo pipefail
           # Fixtures assert structural work bounds (bytes/blocks/lines), not
           # wall time, so debug mode keeps debug_assertions active while
-          # matching the assertions. spellcheck_walks_a_long_note is gated on
-          # #[cfg(target_os = "macos")] and runs in CI on macos-arm64.
-          for filter in \
-            million_word \
-            long_note \
-            hundred_thousand_word \
-            dirty_tracking_stays_exact_on_a_long_note
+          # matching the assertions. spellcheck_walks_a_long_note_chunk_by_chunk
+          # is gated on #[cfg(target_os = "macos")] and runs in CI on macos-arm64.
+          for spec in \
+            pilcrow-core:blocks::tests::rescan_of_a_million_word_note_stops_after_the_edited_paragraph \
+            pilcrow-core:buffer::tests::million_word_buffer_edits_stay_consistent \
+            pilcrow-core:layout::tests::covering_the_first_viewport_of_a_long_note_measures_little \
+            pilcrow-core:layout::tests::jumping_to_the_end_measures_little_and_places_the_suffix_exactly \
+            pilcrow-editor:tests::a_hundred_thousand_word_note_types_at_the_start \
+            pilcrow-editor:tests::jumping_to_the_end_of_a_long_note_lands_without_wrapping_it_all \
+            pilcrow-editor:tests::select_all_reveals_the_caret_in_a_long_note \
+            pilcrow-app:tests::dirty_tracking_stays_exact_on_a_long_note
           do
+            pkg="${spec%%:*}"
+            test_name="${spec#*:}"
             log=$(mktemp)
             trap 'rm -f "$log"' EXIT
-            cargo test --workspace --locked "$filter" 2>&1 | tee "$log"
+            cargo test -p "$pkg" --locked -- "$test_name" --exact 2>&1 | tee "$log"
             passed=$(sed -E 's/\x1b\[[0-9;]*m//g' "$log" | awk '/^test result: ok\. [0-9]+ passed;/ { sum += $4 } END { print sum + 0 }')
             rm -f "$log"
             trap - EXIT
-            echo "Perf filter '$filter' passed $passed test(s)."
-            if [ "$passed" -eq 0 ]; then
-              echo "::error::perf filter '$filter' matched 0 passing tests"
+            echo "Perf fixture '$pkg::$test_name' passed $passed test(s)."
+            if [ "$passed" -ne 1 ]; then
+              echo "::error::perf fixture '$pkg::$test_name' expected 1 passing test, got $passed"
               exit 1
             fi
           done
