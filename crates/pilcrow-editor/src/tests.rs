@@ -3268,3 +3268,288 @@ fn adjust_spell_ranges_drops_edited_word_and_shifts_trailing_words() {
     crate::adjust_spell_ranges(&mut spell, 5, 6, 8);
     assert_eq!(spell, vec![0..3, 14..18]);
 }
+
+#[test]
+fn reading_checked_task_dims_and_strikes_body_only() {
+    let tokens = pilcrow_ui::theme::light();
+    let blocks = pilcrow_core::display::blocks("- [x] read [docs](https://example.com)");
+    assert_eq!(blocks.len(), 1);
+    let block = &blocks[0];
+    assert_eq!(block.task, Some(true));
+    assert_eq!(block.text, "☑ read docs");
+
+    let mut parsed =
+        crate::reading::build_reading_highlights(&block.text, &block.spans, &block.links, &tokens);
+    crate::reading::apply_checked_task_style(&mut parsed.highlights, &tokens);
+
+    let checkbox_len = "☑ ".len();
+    assert!(
+        parsed
+            .highlights
+            .iter()
+            .all(|(range, _)| range.start >= checkbox_len),
+        "checkbox marker should stay unstyled: {:?}",
+        parsed.highlights
+    );
+    let read_hl = parsed
+        .highlights
+        .iter()
+        .find(|(range, _)| &block.text[range.clone()] == "read ")
+        .expect("read body highlight");
+    assert_eq!(read_hl.1.color, Some(tokens.mid));
+    assert_eq!(
+        read_hl.1.strikethrough.as_ref().and_then(|s| s.color),
+        Some(tokens.mid)
+    );
+    let link_hl = parsed
+        .highlights
+        .iter()
+        .find(|(range, _)| &block.text[range.clone()] == "docs")
+        .expect("link highlight");
+    assert_eq!(link_hl.1.color, Some(tokens.accent));
+    assert_eq!(
+        link_hl.1.strikethrough.as_ref().and_then(|s| s.color),
+        Some(tokens.accent)
+    );
+}
+
+#[gpui::test]
+fn tilde_wrapping_inserts_double_tilde_and_preserves_selection_direction(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello world");
+
+    // Forward selection wraps with GFM ~~ and stays forward.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(6);
+            editor.caret = 11;
+            editor.replace_text_in_range(None, "~", window, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), "hello ~~world~~");
+        assert_eq!(editor.anchor, Some(8));
+        assert_eq!(editor.caret, 13);
+    });
+
+    // Reversed selection preserves anchor > caret when wrapping with ~ or *.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(13);
+            editor.caret = 8;
+            editor.replace_text_in_range(None, "*", window, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), "hello ~~*world*~~");
+        assert_eq!(editor.anchor, Some(14));
+        assert_eq!(editor.caret, 9);
+    });
+
+    cx.dispatch_action(Undo);
+    cx.dispatch_action(Redo);
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), "hello ~~*world*~~");
+        assert_eq!(editor.anchor, Some(14));
+        assert_eq!(editor.caret, 9);
+    });
+}
+
+#[gpui::test]
+fn replace_document_recomputes_find_matches_and_keeps_revision_monotonic(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "cat dog cat");
+    cx.dispatch_action(Find);
+    cx.simulate_input("cat");
+    let rev_before = editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find open");
+        assert_eq!(find.matches, vec![0..3, 8..11]);
+        editor.revision()
+    });
+
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            if let Some(find) = editor.find.as_mut() {
+                find.replaced_document = true;
+            }
+            editor.replace_document("bird cat", cx);
+        });
+    });
+    let rev_after = editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find stays open");
+        assert_eq!(find.matches, vec![5..8]);
+        assert_eq!(find.active, Some(0));
+        assert!(!find.replaced_document);
+        assert!(editor.revision() > rev_before);
+        editor.revision()
+    });
+
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_document("bird cat", cx);
+        });
+    });
+    assert!(
+        editor.read_with(&cx, |editor, _| editor.revision()) > rev_after,
+        "reloading identical bytes must still advance revision"
+    );
+
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_document("nothing here", cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find stays open");
+        assert!(find.matches.is_empty());
+        assert_eq!(find.active, None);
+    });
+}
+
+#[gpui::test]
+fn incremental_rewrap_pulls_shortened_word_back_in_editor_view(cx: &mut TestAppContext) {
+    let text = (0..60)
+        .map(|index| format!("word{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (mut cx, editor) = editor_window(cx, &text);
+    let line1_start = editor.read_with(&cx, |editor, _| {
+        let lines = editor.layout.as_ref().expect("layout").lines();
+        assert!(lines.len() >= 3, "expected paragraph to wrap");
+        lines[1].start as usize
+    });
+    let line1_word_len = text[line1_start..]
+        .find(' ')
+        .expect("space after first word on line 1");
+    assert!(line1_word_len > 2);
+
+    // Delete most of the first word on line 1 so the remainder can pull up onto line 0.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(
+                line1_start..line1_start + line1_word_len - 1,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+
+    let (incremental, fresh) = cx.update(|window, cx| {
+        let editor = editor.read(cx);
+        let incremental = editor.layout.as_ref().expect("layout").lines().to_vec();
+        let mut layout = Layout::begin_at(
+            &editor.blocks,
+            editor.last_layout_width,
+            editor.buffer.revision(),
+        );
+        layout.extend(
+            editor.buffer.text(),
+            &editor.blocks,
+            &WindowMeasurer::new(window.text_system()),
+            0,
+        );
+        (incremental, layout.lines().to_vec())
+    });
+    assert_eq!(
+        incremental, fresh,
+        "shortening a word on line N diverged from a fresh layout"
+    );
+}
+
+#[gpui::test]
+fn cancelling_composition_does_not_emit_edited(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "abc");
+    let (recorded, _subscription) = record_events(&mut cx, &editor);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(1..1, window, cx);
+            editor.replace_and_mark_text_in_range(None, "に", Some(1..1), window, cx);
+        });
+    });
+    recorded.borrow_mut().clear();
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "", Some(0..0), window, cx);
+            editor.unmark_text(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "abc"
+    );
+    assert!(
+        !recorded
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, EditorEvent::Edited { .. })),
+        "cancelling composition emitted Edited: {:?}",
+        recorded.borrow()
+    );
+}
+
+#[gpui::test]
+fn replace_current_match_commits_live_ime_composition(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "foo bar");
+    cx.dispatch_action(Find);
+    cx.simulate_input("foo");
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            if let Some(find) = editor.find.as_mut() {
+                find.editing = false;
+                find.replacement = "baz".to_owned();
+            }
+            editor.set_selected_text_range(7..7, window, cx);
+            editor.replace_and_mark_text_in_range(None, "!", Some(1..1), window, cx);
+            assert!(editor.has_composition());
+            editor.replace_current_match(false, window, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "baz bar!");
+    });
+}
+
+#[gpui::test]
+fn toggle_task_action_is_ignored_while_editing_find(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "- [ ] todo");
+    cx.dispatch_action(Find);
+    assert!(editor.read_with(&cx, |editor, _| editor.find_editing()));
+    cx.dispatch_action(ToggleTask);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "- [ ] todo"
+    );
+}
+
+#[gpui::test]
+fn selection_actions_are_ignored_in_reading_view(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello world");
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_text_range(3..3, window, cx);
+        });
+    });
+    cx.dispatch_action(ToggleReading);
+    let (recorded, _subscription) = record_events(&mut cx, &editor);
+
+    cx.dispatch_action(SelectAll);
+    cx.dispatch_action(SelectLeft);
+    cx.dispatch_action(SelectRight);
+    cx.run_until_parked();
+
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert_eq!(editor.caret, 3);
+        assert_eq!(editor.anchor, None);
+    });
+    assert!(
+        !recorded.borrow().contains(&EditorEvent::SelectionChanged),
+        "reading view should not emit SelectionChanged: {:?}",
+        recorded.borrow()
+    );
+}

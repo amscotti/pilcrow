@@ -290,16 +290,22 @@ impl EntityInputHandler for EditorView {
                 .as_ref()
                 .is_none_or(|r| self.byte_range_from_utf16(r.clone()) == (sel_start..sel_end))
         {
+            let reversed = self.anchor.is_some_and(|anchor| anchor > self.caret);
             let selected = self.buffer.text()[sel_start..sel_end].to_owned();
-            let dlen = text.len();
-            let wrapped = format!("{text}{selected}{text}");
+            let delimiter = if text == "~" { "~~" } else { text.as_str() };
+            let dlen = delimiter.len();
+            let wrapped = format!("{delimiter}{selected}{delimiter}");
             self.replace_range(sel_start..sel_end, &wrapped, EditGroup::Other, window, cx);
             let inner_start = sel_start + dlen;
             let inner_end = inner_start + selected.len();
-            self.anchor = Some(inner_start);
-            self.caret = inner_end;
-            self.history
-                .set_last_selection_after(Some((inner_start, inner_end)));
+            let (anchor, caret) = if reversed {
+                (inner_end, inner_start)
+            } else {
+                (inner_start, inner_end)
+            };
+            self.anchor = Some(anchor);
+            self.caret = caret;
+            self.history.set_last_selection_after(Some((anchor, caret)));
             self.reveal_caret();
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();

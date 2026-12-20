@@ -108,6 +108,16 @@ impl Buffer {
         start + text.len()
     }
 
+    /// Replaces the entire buffer contents while keeping [`Buffer::revision`]
+    /// monotonically increasing so revision-keyed caches cannot collide across
+    /// a document reload.
+    pub fn replace_all(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.line_starts = line_starts_for(text);
+        self.hash = content_hash(text);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// The summed line hashes of the complete lines overlapping
     /// `[start, end)` in the current text. Pure insertions (`start == end`)
     /// still cover the line being inserted into, because its bytes change.
@@ -642,6 +652,25 @@ mod tests {
         assert_eq!(buffer.replace(0..usize::MAX, "x"), 1);
         assert_eq!(buffer.text(), "x");
         assert_eq!(buffer.revision(), 1);
+    }
+
+    #[test]
+    fn replace_all_keeps_revision_monotonic_and_updates_index() {
+        let mut buffer = Buffer::new("alpha\nbeta");
+        buffer.insert(10, "\ngamma");
+        let rev = buffer.revision();
+        assert_eq!(rev, 1);
+
+        buffer.replace_all("one\ntwo");
+        assert_eq!(buffer.text(), "one\ntwo");
+        assert_eq!(buffer.line_count(), 2);
+        assert_eq!(buffer.line_start(1), 4);
+        assert_eq!(buffer.content_hash(), super::content_hash("one\ntwo"));
+        assert!(buffer.revision() > rev);
+
+        let rev2 = buffer.revision();
+        buffer.replace_all("one\ntwo");
+        assert!(buffer.revision() > rev2, "reload must not reuse revisions");
     }
 
     #[test]

@@ -578,10 +578,12 @@ impl Layout {
         self.done = false;
     }
 
-    /// Drop the placed lines from the visual line containing `offset` onward,
-    /// keeping earlier lines of the same block. Returns the block-local byte
-    /// where re-wrapping should resume. This is the incremental path for a
-    /// long paragraph: the prefix before the edited line is unchanged.
+    /// Drop the placed lines from the visual line preceding the one
+    /// containing `offset` onward (or the first visual line of the block), so
+    /// shortening a word on line N can pull it back onto line N-1. Returns the
+    /// block-local byte where re-wrapping should resume. This is the
+    /// incremental path for a long paragraph: the prefix before the rewrap
+    /// line is unchanged.
     pub fn truncate_block_from_offset(&mut self, block: usize, offset: usize) -> Option<usize> {
         let first = self
             .lines
@@ -599,14 +601,25 @@ impl Layout {
                 break;
             }
         }
-        let (keep, from) = chosen.or_else(|| {
-            self.lines[first..]
-                .iter()
-                .rposition(|line| line.block as usize == block)
-                .map(|index| (first + index, self.lines[first + index].start as usize))
-        })?;
+        let (keep, from) = chosen
+            .or_else(|| {
+                self.lines[first..]
+                    .iter()
+                    .rposition(|line| line.block as usize == block)
+                    .map(|index| (first + index, self.lines[first + index].start as usize))
+            })
+            .map(|(keep, from)| {
+                // Rewrap from the previous visual line when one exists so
+                // shortening a word on line N can pull it back onto line N-1.
+                if keep > first {
+                    let prev = keep - 1;
+                    (prev, self.lines[prev].start as usize)
+                } else {
+                    (keep, from)
+                }
+            })?;
         self.lines.truncate(keep);
-        self.total = if keep > 0 {
+        self.total = if keep > first {
             let last = self.lines[keep - 1];
             last.y + last.h
         } else {
@@ -2062,13 +2075,16 @@ mod tests {
         assert!(original.len() > 8);
         let line = original[5];
         let from = line.start as usize;
-        let prefix = original[..5].to_vec();
-        assert!(layout.truncate_block_from_offset(0, from).is_some());
-        assert!(layout.rewrap_block_from(&text, &blocks, &FakeMeasurer::default(), 0, from));
+        let prefix = original[..4].to_vec();
+        let rewrap_from = layout
+            .truncate_block_from_offset(0, from)
+            .expect("rewrap offset");
+        assert_eq!(rewrap_from, original[4].start as usize);
+        assert!(layout.rewrap_block_from(&text, &blocks, &FakeMeasurer::default(), 0, rewrap_from));
         layout.extend(&text, &blocks, &FakeMeasurer::default(), 0);
         let fresh = build(&text, &blocks, width);
         assert_eq!(layout.lines(), fresh.lines());
-        assert_eq!(&layout.lines()[..5], &prefix[..]);
+        assert_eq!(&layout.lines()[..4], &prefix[..]);
     }
 
     #[test]
@@ -2078,8 +2094,9 @@ mod tests {
         let mut layout = build(text, &blocks, 110.0);
         let lines = layout.lines().to_vec();
         assert!(lines.len() > 2);
-        let from = lines[1].start as usize;
-        assert!(layout.truncate_block_from_offset(0, from).is_some());
+        let from = layout
+            .truncate_block_from_offset(0, lines[1].start as usize)
+            .expect("rewrap offset");
         assert!(layout.rewrap_block_from(text, &blocks, &FakeMeasurer::default(), 0, from));
         layout.extend(text, &blocks, &FakeMeasurer::default(), 0);
         let fresh = build(text, &blocks, 110.0);
@@ -2112,8 +2129,10 @@ mod tests {
         let line = layout.lines()[layout.lines().len() * 3 / 4];
         let from = line.start as usize;
         initial.calls.set(0);
-        assert!(layout.truncate_block_from_offset(0, from).is_some());
-        assert!(layout.rewrap_block_from(&text, &blocks, &initial, 0, from));
+        let rewrap_from = layout
+            .truncate_block_from_offset(0, from)
+            .expect("rewrap offset");
+        assert!(layout.rewrap_block_from(&text, &blocks, &initial, 0, rewrap_from));
         let suffix_calls = initial.calls.get();
 
         let full = Counting {
@@ -2138,8 +2157,9 @@ mod tests {
         let mut layout = Layout::begin_at_scaled(&blocks, 180.0, 7, 1.25);
         layout.extend(&text, &blocks, &FakeMeasurer::default(), 0);
         let line = layout.lines()[layout.lines().len() / 2];
-        let from = line.start as usize;
-        assert!(layout.truncate_block_from_offset(0, from).is_some());
+        let from = layout
+            .truncate_block_from_offset(0, line.start as usize)
+            .expect("rewrap offset");
         assert!(layout.rewrap_block_from(&text, &blocks, &FakeMeasurer::default(), 0, from));
         layout.extend(&text, &blocks, &FakeMeasurer::default(), 0);
         let mut fresh = Layout::begin_at_scaled(&blocks, 180.0, 7, 1.25);
@@ -2168,5 +2188,127 @@ mod tests {
             assert!(close(layout.total(), unit.total()));
             assert!(layout.matches_scaled(1, 200.0, 1.0));
         }
+    }
+
+    #[test]
+    fn shortening_a_word_on_line_n_pulls_it_back_onto_line_n_minus_one() {
+        // FakeMeasurer::default() gives 10pt per char, so width 120 fits 12 chars.
+        // "aaaa bbbb" (9 chars) fits line 0; "cccccc" (6 chars) wraps to line 1.
+        let mut text = "aaaa bbbb cccccc dddd eeee ffff".to_owned();
+        let width = 120.0;
+        let blocks = scan(&text);
+        let mut layout = build(&text, &blocks, width);
+        let lines_before = layout.lines().to_vec();
+        assert!(lines_before.len() >= 3);
+        let line1 = lines_before[1];
+        assert_eq!(
+            &text[line1.start as usize..line1.end as usize],
+            "cccccc dddd"
+        );
+
+        // Shortening "cccccc" -> "cc" lets it pull back onto line 0 ("aaaa bbbb cc").
+        let edit_start = line1.start as usize;
+        text.replace_range(edit_start..edit_start + 4, "");
+        let new_blocks = scan(&text);
+        let rewrap_from = layout
+            .truncate_block_from_offset(0, edit_start)
+            .expect("rewrap offset");
+        assert_eq!(rewrap_from, 0);
+        assert!(layout.rewrap_block_from(
+            &text,
+            &new_blocks,
+            &FakeMeasurer::default(),
+            0,
+            rewrap_from
+        ));
+        layout.extend(&text, &new_blocks, &FakeMeasurer::default(), 0);
+
+        let fresh = build(&text, &new_blocks, width);
+        assert_eq!(layout.lines(), fresh.lines());
+        assert_eq!(
+            &text[layout.lines()[0].start as usize..layout.lines()[0].end as usize],
+            "aaaa bbbb cc"
+        );
+        assert!(close(layout.total(), fresh.total()));
+    }
+
+    #[test]
+    fn deletions_across_wrap_boundaries_match_fresh_layout() {
+        let base = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+        for width in [96.0, 120.0, 160.0] {
+            let blocks = scan(base);
+            let initial = build(base, &blocks, width);
+            let lines = initial.lines();
+            assert!(lines.len() >= 3);
+            for (line_idx, line) in lines.iter().enumerate().skip(1) {
+                let start = line.start as usize;
+                let end = line.end as usize;
+                let word_len = base[start..end].find(' ').unwrap_or(end - start);
+                for del_len in 1..=word_len {
+                    let mut edited = base.to_owned();
+                    edited.replace_range(start..start + del_len, "");
+                    let new_blocks = scan(&edited);
+                    let mut inc = build(base, &blocks, width);
+                    let from = inc
+                        .truncate_block_from_offset(0, start)
+                        .expect("rewrap offset");
+                    assert!(inc.rewrap_block_from(
+                        &edited,
+                        &new_blocks,
+                        &FakeMeasurer::default(),
+                        0,
+                        from
+                    ));
+                    inc.extend(&edited, &new_blocks, &FakeMeasurer::default(), 0);
+                    let fresh = build(&edited, &new_blocks, width);
+                    assert_eq!(
+                        inc.lines(),
+                        fresh.lines(),
+                        "width={width} line={line_idx} del_len={del_len}"
+                    );
+                    assert!(
+                        close(inc.total(), fresh.total()),
+                        "total mismatch width={width} line={line_idx} del_len={del_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_block_from_offset_keeps_prev_block_gap_when_keep_equals_first() {
+        let text = "# Heading\n\nSecond paragraph with several words to wrap cleanly";
+        let blocks = scan(text);
+        let target = blocks
+            .iter()
+            .position(|b| b.kind == crate::BlockKind::Paragraph)
+            .expect("paragraph block");
+        assert!(target > 0);
+        let mut layout = build(text, &blocks, 140.0);
+        let expected_total = layout.block_top(target).expect("paragraph top");
+        let prev_line = layout
+            .lines()
+            .iter()
+            .rfind(|line| (line.block as usize) < target)
+            .expect("previous block line");
+        assert!(
+            expected_total > prev_line.y + prev_line.h,
+            "previous block should have a non-zero trailing gap"
+        );
+
+        let from = layout
+            .truncate_block_from_offset(target, 0)
+            .expect("rewrap offset");
+        assert_eq!(from, 0);
+        assert!(
+            close(layout.total(), expected_total),
+            "total {} omitted prev block gap (expected {})",
+            layout.total(),
+            expected_total
+        );
+        layout.extend(text, &blocks, &FakeMeasurer::default(), 0);
+        let fresh = build(text, &blocks, 140.0);
+        assert_eq!(layout.lines(), fresh.lines());
+        assert!(close(layout.total(), fresh.total()));
     }
 }

@@ -129,6 +129,22 @@ pub(crate) fn build_reading_highlights(
     }
 }
 
+/// Dim checked-task body text to `tokens.mid` while keeping link accents and
+/// matching each struck run's line color to its text color.
+pub(crate) fn apply_checked_task_style(
+    highlights: &mut [(Range<usize>, HighlightStyle)],
+    tokens: &Tokens,
+) {
+    for (_, style) in highlights {
+        if let Some(strike) = style.strikethrough.as_mut() {
+            if style.color.is_none() {
+                style.color = Some(tokens.mid);
+            }
+            strike.color = style.color;
+        }
+    }
+}
+
 pub(crate) fn page(
     text: &str,
     width: f32,
@@ -175,10 +191,13 @@ pub(crate) fn page(
                 .bg(tokens.rule)
         } else {
             let ReadingHighlights {
-                highlights,
+                mut highlights,
                 click_ranges,
                 click_urls,
             } = build_reading_highlights(&block.text, &block.spans, &block.links, tokens);
+            if block.task == Some(true) {
+                apply_checked_task_style(&mut highlights, tokens);
+            }
             let content = if block.text.is_empty() {
                 SharedString::from("").into_any_element()
             } else {
