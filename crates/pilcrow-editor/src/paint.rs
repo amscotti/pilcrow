@@ -604,10 +604,14 @@ impl Render for EditorView {
         if let Some(find_bar) = find_bar {
             root = root.child(find_bar);
         }
+        let a11y_active = window.is_a11y_active();
+        if !a11y_active {
+            self.a11y_cache.borrow_mut().take();
+        }
         if self.reading {
             root.child(self.reading_page(window))
         } else {
-            let a11y_snapshot = if window.is_a11y_active() {
+            let a11y_snapshot = if a11y_active {
                 let mut cache = self.a11y_cache.borrow_mut();
                 Some(a11y::A11yCache::refresh(
                     &mut cache,
@@ -617,7 +621,6 @@ impl Render for EditorView {
                     self.anchor,
                 ))
             } else {
-                self.a11y_cache.borrow_mut().take();
                 None
             };
             let a11y_value = a11y_snapshot

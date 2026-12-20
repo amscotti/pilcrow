@@ -306,6 +306,17 @@ fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit
                     } else {
                         open_pos = Some(cursor + run - 1);
                     }
+                } else if open_pos.is_none()
+                    && run == 2
+                    && at == para.start + cursor + 1
+                    && (!is_code_delim || code_span_end(cursor, 2).is_none())
+                {
+                    let start = para.start + cursor;
+                    return Some(FormatEdit {
+                        range: start..start + 2,
+                        replacement: String::new(),
+                        after: Placement::Caret(start),
+                    });
                 }
                 cursor += run;
                 continue;
@@ -986,5 +997,40 @@ mod tests {
         assert_eq!(e.range, 10..13);
         assert_eq!(e.replacement, "b");
         assert_eq!(e.after, Placement::Caret(10));
+    }
+
+    #[test]
+    fn double_pressing_italic_or_code_on_collapsed_caret_toggles_empty_pair_off() {
+        // Standalone Italic on empty text: "" -> "__" (caret 1) -> "" (caret 0).
+        let first = edit("", 0, 0, 0, Command::Italic);
+        assert_eq!(first.replacement, "__");
+        assert_eq!(first.after, Placement::Caret(1));
+        let second = edit("__", 1, 1, 1, Command::Italic);
+        assert_eq!(second.range, 0..2);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(0));
+
+        // Intraword Italic: "keyword" (caret 3) -> "key**word" (caret 4) -> "keyword" (caret 3).
+        let first = edit("keyword", 3, 3, 3, Command::Italic);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(4));
+        let second = edit("key**word", 4, 4, 4, Command::Italic);
+        assert_eq!(second.range, 3..5);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(3));
+
+        // Standalone Code on empty text: "" -> "``" (caret 1) -> "" (caret 0).
+        let first = edit("", 0, 0, 0, Command::Code);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(1));
+        let second = edit("``", 1, 1, 1, Command::Code);
+        assert_eq!(second.range, 0..2);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(0));
+
+        // Double-backtick closed span is not treated as an empty single-backtick pair.
+        let closed = edit("``x``", 1, 1, 1, Command::Code);
+        assert_eq!(closed.range, 1..1);
+        assert_eq!(closed.replacement, "``");
     }
 }
