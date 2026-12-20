@@ -1404,6 +1404,9 @@ impl EditorView {
     }
 
     fn replace_current_match(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         let Some(find) = self.find.as_ref() else {
             return;
         };
@@ -1738,6 +1741,7 @@ impl EditorView {
             }
         }
         self.invalidate_after_edit_with_event(old_revision, start, end, edit_end, false, cx);
+        cx.emit(EditorEvent::CompositionEnded);
     }
 
     /// Ends a live composition before a normal edit or command. Leaving a
@@ -2083,6 +2087,9 @@ impl EditorView {
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find.as_ref().is_some_and(|find| find.editing) {
             self.move_find_cursor(-1, window, cx);
             return;
@@ -2108,6 +2115,9 @@ impl EditorView {
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find.as_ref().is_some_and(|find| find.editing) {
             self.move_find_cursor(1, window, cx);
             return;
@@ -2889,7 +2899,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -2911,6 +2921,9 @@ impl EditorView {
     }
 
     fn delete_word(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find_editing() {
             if forward {
                 self.delete_find_forward(window, cx);
@@ -2975,7 +2988,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -2994,7 +3007,7 @@ impl EditorView {
     }
 
     fn select_line_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -3012,7 +3025,7 @@ impl EditorView {
     }
 
     fn select_doc_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -3133,6 +3146,9 @@ impl EditorView {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find_editing() {
             let Some(find) = self.find.as_mut() else {
                 return;
@@ -3402,7 +3418,7 @@ impl EditorView {
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -3411,7 +3427,7 @@ impl EditorView {
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);

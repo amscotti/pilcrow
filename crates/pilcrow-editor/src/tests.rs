@@ -3352,6 +3352,35 @@ fn tilde_wrapping_inserts_double_tilde_and_preserves_selection_direction(cx: &mu
         assert_eq!(editor.anchor, Some(14));
         assert_eq!(editor.caret, 9);
     });
+
+    // Reversed ~ selection preserves anchor > caret and survives undo/redo.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_document("héllo 🌍", cx);
+            editor.anchor = Some("héllo 🌍".len());
+            editor.caret = 0;
+            editor.replace_text_in_range(None, "~", window, cx);
+        });
+    });
+    let expected = "~~héllo 🌍~~";
+    let inner_end = 2 + "héllo 🌍".len();
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), expected);
+        assert_eq!(editor.anchor, Some(inner_end));
+        assert_eq!(editor.caret, 2);
+    });
+    cx.dispatch_action(Undo);
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), "héllo 🌍");
+        assert_eq!(editor.anchor, Some("héllo 🌍".len()));
+        assert_eq!(editor.caret, 0);
+    });
+    cx.dispatch_action(Redo);
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.text(), expected);
+        assert_eq!(editor.anchor, Some(inner_end));
+        assert_eq!(editor.caret, 2);
+    });
 }
 
 #[gpui::test]
@@ -3489,6 +3518,11 @@ fn cancelling_composition_does_not_emit_edited(cx: &mut TestAppContext) {
         "cancelling composition emitted Edited: {:?}",
         recorded.borrow()
     );
+    assert!(
+        recorded.borrow().contains(&EditorEvent::CompositionEnded),
+        "cancelling composition must emit CompositionEnded to re-arm timers: {:?}",
+        recorded.borrow()
+    );
 }
 
 #[gpui::test]
@@ -3528,10 +3562,11 @@ fn toggle_task_action_is_ignored_while_editing_find(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn selection_actions_are_ignored_in_reading_view(cx: &mut TestAppContext) {
-    let (mut cx, editor) = editor_window(cx, "hello world");
+    let (mut cx, editor) = editor_window(cx, "hello world\nsecond line");
     cx.update(|window, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
         editor.update(cx, |editor, cx| {
-            editor.set_selected_text_range(3..3, window, cx);
+            editor.set_selected_text_range(2..5, window, cx);
         });
     });
     cx.dispatch_action(ToggleReading);
@@ -3540,13 +3575,34 @@ fn selection_actions_are_ignored_in_reading_view(cx: &mut TestAppContext) {
     cx.dispatch_action(SelectAll);
     cx.dispatch_action(SelectLeft);
     cx.dispatch_action(SelectRight);
+    cx.dispatch_action(SelectUp);
+    cx.dispatch_action(SelectDown);
+    cx.dispatch_action(Left);
+    cx.dispatch_action(Right);
+    cx.dispatch_action(WordLeft);
+    cx.dispatch_action(WordRight);
+    cx.dispatch_action(SelectWordLeft);
+    cx.dispatch_action(SelectWordRight);
+    cx.dispatch_action(SelectHome);
+    cx.dispatch_action(SelectEnd);
+    cx.dispatch_action(SelectDocStart);
+    cx.dispatch_action(SelectDocEnd);
+    cx.dispatch_action(SelectPageUp);
+    cx.dispatch_action(SelectPageDown);
+    cx.dispatch_action(Cut);
     cx.run_until_parked();
 
     editor.read_with(&cx, |editor, _| {
         assert!(editor.reading);
-        assert_eq!(editor.caret, 3);
-        assert_eq!(editor.anchor, None);
+        assert_eq!(editor.anchor, Some(2));
+        assert_eq!(editor.caret, 5);
+        assert_eq!(editor.text(), "hello world\nsecond line");
     });
+    assert_eq!(
+        cx.update(|_window, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("sentinel".to_owned()),
+        "cut in reading view must not overwrite clipboard"
+    );
     assert!(
         !recorded.borrow().contains(&EditorEvent::SelectionChanged),
         "reading view should not emit SelectionChanged: {:?}",

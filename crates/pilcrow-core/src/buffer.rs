@@ -52,7 +52,9 @@ impl Buffer {
         &self.text
     }
 
-    /// Bumped once per edit that changes the text.
+    /// Bumped once per edit that changes the text, and unconditionally by
+    /// [`Buffer::replace_all`] so revision-keyed caches cannot collide across a
+    /// document reload.
     pub fn revision(&self) -> u64 {
         self.revision
     }

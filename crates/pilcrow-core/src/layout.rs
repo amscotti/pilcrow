@@ -2094,9 +2094,17 @@ mod tests {
         let mut layout = build(text, &blocks, 110.0);
         let lines = layout.lines().to_vec();
         assert!(lines.len() > 2);
+        // Use an offset strictly inside line 2 (past line 1's inclusive end)
+        // so the N - 1 backup lands on continuation line 1 (kept == 1).
+        let target = lines[2].end as usize;
+        assert!(target > lines[1].end as usize);
         let from = layout
-            .truncate_block_from_offset(0, lines[1].start as usize)
+            .truncate_block_from_offset(0, target)
             .expect("rewrap offset");
+        assert_eq!(
+            from, lines[1].start as usize,
+            "should keep line 0 and rewrap from continuation line 1"
+        );
         assert!(layout.rewrap_block_from(text, &blocks, &FakeMeasurer::default(), 0, from));
         layout.extend(text, &blocks, &FakeMeasurer::default(), 0);
         let fresh = build(text, &blocks, 110.0);
