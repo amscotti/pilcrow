@@ -4245,6 +4245,140 @@ fn scrolled_find_field_clips_ime_bounds_and_maps_clicks(cx: &mut TestAppContext)
                 "hit near right edge of scrolled field returned {idx}, expected near {}",
                 long_query.len()
             );
+
+            // Moving selection to the start without repaint must recompute
+            // scroll_x for synchronous IME/selection bounds.
+            editor.set_selected_text_range(0..3, window, cx);
+            let sel_start = editor.selection_bounds_for_range(0..3, dummy, window, cx);
+            assert_eq!(
+                sel_start.len(),
+                1,
+                "selection_bounds_for_range(0..3) must be non-empty after moving selection to start without redraw"
+            );
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b3 = editor
+                .bounds_for_range(3..3, dummy, window, cx)
+                .expect("b3");
+            assert!(
+                b0.left() < b3.left(),
+                "bounds_for_range must advance monotonically after jumping to start: {b0:?} vs {b3:?}"
+            );
+
+            // Clearing a scrolled field without repaint must reset stale scroll_x.
+            editor.replace_text_in_range(Some(0..long_query.len()), "", window, cx);
+            assert_eq!(
+                editor.find_geometry.borrow()[FindField::Query.index()].scroll_x,
+                px(0.0),
+                "clearing a scrolled find field must reset scroll_x"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn clicking_find_field_commits_live_document_composition(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello world");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+
+    // Click the page to blur find editing while keeping the bar open.
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    assert!(!editor.read_with(&cx, |editor, _| editor.find_editing()));
+    assert!(editor.read_with(&cx, |editor, _| editor.is_finding()));
+
+    // Start a live IME preedit on the page.
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+
+    // Clicking find-query must commit the document composition first.
+    let query_bounds = cx.debug_bounds("find-query").expect("find-query bounds");
+    cx.simulate_click(query_bounds.center(), gpui::Modifiers::default());
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "hello worldnihon");
+    });
+
+    // Closing Find leaves arrows and typing working without overwriting the preedit.
+    cx.dispatch_action(CloseFind);
+    let caret_before = editor.read_with(&cx, |editor, _| editor.caret);
+    cx.dispatch_action(Left);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret),
+        caret_before - 1,
+        "Left must move the caret after CloseFind"
+    );
+    cx.simulate_input("!");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "hello worldniho!n",
+        "typing must insert at caret instead of overwriting committed preedit"
+    );
+}
+
+#[gpui::test]
+fn find_ime_collapsed_grapheme_and_enter_guards(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "foo bar");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            // Collapsed caret inside combining grapheme stays collapsed at grapheme start.
+            editor.replace_and_mark_text_in_range(None, "e\u{0301}x", Some(1..1), window, cx);
+            let sel = editor
+                .selected_text_range(false, window, cx)
+                .expect("find selection");
+            assert_eq!(
+                sel.range,
+                0..0,
+                "collapsed caret inside combining mark must stay collapsed"
+            );
+            let dummy = Bounds::default();
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            assert_eq!(
+                b0.left(),
+                b1.left(),
+                "bounds_for_range must snap intra-grapheme offset to grapheme start"
+            );
+        });
+    });
+
+    // Enter and Shift-Enter are ignored while find.marked is active.
+    let active_before = editor.read_with(&cx, |editor, _| editor.active_find_match());
+    cx.dispatch_action(InsertNewline);
+    cx.dispatch_action(ShiftEnter);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "foo bar"
+    );
+
+    // Replacing a match while find has a live composition finishes find.marked.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(Some(0..3), "foo", None, window, cx);
+            assert!(editor.marked_text_range(window, cx).is_some());
+            editor.replace_current_match(false, window, cx);
+            assert_eq!(editor.marked_text_range(window, cx), None);
         });
     });
 }

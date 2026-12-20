@@ -43,7 +43,7 @@ pub(crate) fn compute_find_scroll_x(
         if caret_x - scroll_x > (field_width - CARET_WIDTH).max(px(0.0)) {
             scroll_x = (caret_x - field_width + CARET_WIDTH).max(px(0.0));
         } else if caret_x - scroll_x < px(0.0) {
-            scroll_x = caret_x.max(px(0.0));
+            scroll_x = (caret_x - field_width * 0.25).max(px(0.0));
         }
         scroll_x = scroll_x.clamp(px(0.0), max_scroll);
     }

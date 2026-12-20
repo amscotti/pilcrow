@@ -1212,59 +1212,90 @@ impl EditorView {
         Some(closest_grapheme_index(shaped, value, local_x))
     }
 
+    fn reset_find_geometry_if_empty(&self, field: FindField) {
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|find| find.field_value(field).is_empty())
+        {
+            let geom = &mut self.find_geometry.borrow_mut()[field.index()];
+            geom.shaped = None;
+            geom.text = None;
+            geom.scroll_x = px(0.0);
+        }
+    }
+
     /// Return painted geometry for `field` matching `value`, reshaping on
     /// demand when the field changed since the last paint (e.g. synchronous
     /// AppKit IME `setMarkedText:` -> `firstRectForCharacterRange:`).
+    ///
+    /// When `recompute_scroll` is true (bounds queries), `scroll_x` is updated
+    /// locally to keep the current cursor visible without mutating the painted
+    /// `scroll_x` used by pointer hit-testing.
     fn fresh_find_geometry(
         &self,
         field: FindField,
         value: &str,
+        recompute_scroll: bool,
         window: &mut Window,
     ) -> Option<(Bounds<Pixels>, ShapedLine, Pixels)> {
+        if value.is_empty() {
+            let geom = &mut self.find_geometry.borrow_mut()[field.index()];
+            geom.shaped = None;
+            geom.text = None;
+            geom.scroll_x = px(0.0);
+            return None;
+        }
         let (bounds, prev_scroll_x, cached) = {
             let geom = &self.find_geometry.borrow()[field.index()];
             let bounds = geom.bounds?;
+            let prev_scroll_x = if geom.text.is_none() {
+                px(0.0)
+            } else {
+                geom.scroll_x
+            };
             let cached = (geom.text.as_deref() == Some(value))
                 .then(|| geom.shaped.clone())
                 .flatten();
-            (bounds, geom.scroll_x, cached)
+            (bounds, prev_scroll_x, cached)
         };
-        if value.is_empty() {
-            return None;
-        }
-        if let Some(shaped) = cached {
-            return Some((bounds, shaped, prev_scroll_x));
-        }
-        let display = SharedString::from(paint::find_display_text(value));
-        let run = TextRun {
-            len: display.len(),
-            font: font(BODY_FONT),
-            color: self.tokens.ink,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let shaped = if let Some(shaped) = cached {
+            shaped
+        } else {
+            let display = SharedString::from(paint::find_display_text(value));
+            let run = TextRun {
+                len: display.len(),
+                font: font(BODY_FONT),
+                color: self.tokens.ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(display, px(12.0), &[run], None);
+            let geom = &mut self.find_geometry.borrow_mut()[field.index()];
+            geom.shaped = Some(shaped.clone());
+            geom.text = Some(value.to_owned());
+            geom.scroll_x = prev_scroll_x;
+            shaped
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.0), &[run], None);
-        let (cursor, is_active) = self.find.as_ref().map_or((value.len(), false), |find| {
-            (
-                find.field_cursor(field),
-                self.focus_handle.is_focused(window) && find.editing && find.field == field,
+        let scroll_x = if recompute_scroll {
+            let (cursor, is_active) = self.find.as_ref().map_or((value.len(), false), |find| {
+                (
+                    find.field_cursor(field),
+                    self.focus_handle.is_focused(window) && find.editing && find.field == field,
+                )
+            });
+            paint::compute_find_scroll_x(
+                &shaped,
+                bounds.size.width,
+                prev_scroll_x,
+                cursor,
+                is_active,
             )
-        });
-        let scroll_x = paint::compute_find_scroll_x(
-            &shaped,
-            bounds.size.width,
-            prev_scroll_x,
-            cursor,
-            is_active,
-        );
-        self.find_geometry.borrow_mut()[field.index()] = FindFieldGeometry {
-            bounds: Some(bounds),
-            shaped: Some(shaped.clone()),
-            text: Some(value.to_owned()),
-            scroll_x,
+        } else {
+            prev_scroll_x
         };
         Some((bounds, shaped, scroll_x))
     }
@@ -1367,7 +1398,13 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find.is_none() {
+            return;
+        }
         let hit = self.find_hit_test_offset(field, event.position);
+        // Commit any live document IME composition before switching the
+        // shared EntityInputHandler back to the find bar.
+        self.commit_composition(window);
         let Some(find) = self.find.as_mut() else {
             return;
         };
@@ -1477,7 +1514,8 @@ impl EditorView {
             find.replaced_document = false;
             find.replace_range(previous..cursor, "");
         }
-        let query_changed = find.field == FindField::Query;
+        let (field, query_changed) = (find.field, find.field == FindField::Query);
+        self.reset_find_geometry_if_empty(field);
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
@@ -1507,7 +1545,8 @@ impl EditorView {
             find.replaced_document = false;
             find.replace_range(cursor..end, "");
         }
-        let query_changed = find.field == FindField::Query;
+        let (field, query_changed) = (find.field, find.field == FindField::Query);
+        self.reset_find_geometry_if_empty(field);
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
@@ -1546,7 +1585,8 @@ impl EditorView {
             find.replaced_document = false;
             find.replace_range(from..to, "");
         }
-        let query_changed = find.field == FindField::Query;
+        let (field, query_changed) = (find.field, find.field == FindField::Query);
+        self.reset_find_geometry_if_empty(field);
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
@@ -1678,6 +1718,11 @@ impl EditorView {
         };
         if find.matches.is_empty() {
             return;
+        }
+        if let Some(find) = self.find.as_mut()
+            && find.finish_composition()
+        {
+            window.notify_text_input_changed(&self.focus_handle);
         }
         self.commit_composition(window, cx);
         let Some(find) = self.find.as_ref() else {
@@ -2913,7 +2958,9 @@ impl EditorView {
             return;
         }
         if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
-            find.finish_composition();
+            if find.finish_composition() {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
             find.select_all();
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
@@ -2967,6 +3014,9 @@ impl EditorView {
 
     fn insert_newline(&mut self, _: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            if find.marked.is_some() {
+                return;
+            }
             if find.field == FindField::Replacement {
                 self.replace_current_match(false, window, cx);
             } else {
@@ -3160,6 +3210,9 @@ impl EditorView {
 
     fn shift_enter(&mut self, _: &ShiftEnter, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            if find.marked.is_some() {
+                return;
+            }
             if find.field == FindField::Replacement {
                 self.replace_current_match(true, window, cx);
             } else {
@@ -3255,7 +3308,8 @@ impl EditorView {
                         find.replace_range(0..cursor, "");
                     }
                 }
-                let query_changed = find.field == FindField::Query;
+                let (field, query_changed) = (find.field, find.field == FindField::Query);
+                self.reset_find_geometry_if_empty(field);
                 if query_changed {
                     self.refresh_find(true, Some(window), cx);
                 } else {
@@ -3467,7 +3521,8 @@ impl EditorView {
             find.replaced_document = false;
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             find.replace_range(range, "");
-            let query_changed = find.field == FindField::Query;
+            let (field, query_changed) = (find.field, find.field == FindField::Query);
+            self.reset_find_geometry_if_empty(field);
             if query_changed {
                 self.refresh_find(true, Some(window), cx);
             } else {
@@ -4055,7 +4110,8 @@ impl EditorView {
                 return;
             };
             let anchor = find.drag_anchor.unwrap_or_else(|| find.field_cursor(field));
-            if find.field_cursor(field) == offset && find.anchor() == Some(anchor) {
+            let expected_anchor = (anchor != offset).then_some(anchor);
+            if find.field_cursor(field) == offset && find.anchor() == expected_anchor {
                 return;
             }
             find.set_selection(Some(anchor), offset);

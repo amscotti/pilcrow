@@ -84,7 +84,9 @@ impl EntityInputHandler for EditorView {
         }
         if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
             let range = find_byte_range_from_utf16(find.value(), range_utf16);
-            find.finish_composition();
+            if find.finish_composition() {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
             find.set_selection((range.start < range.end).then_some(range.start), range.end);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
@@ -266,6 +268,8 @@ impl EntityInputHandler for EditorView {
                 find.replaced_document = false;
                 find.field == FindField::Query
             };
+            let field = find.field;
+            self.reset_find_geometry_if_empty(field);
             if query_changed {
                 self.refresh_find(true, Some(window), cx);
             } else {
@@ -490,20 +494,14 @@ impl EntityInputHandler for EditorView {
             }
             find.marked = Some(start..start + normalized.len());
             if let Some(selected) = _new_selected_range {
-                let selected_start = grapheme_at_or_before(
-                    &normalized,
-                    Self::offset_from_utf16(&normalized, selected.start),
-                );
-                let selected_end = grapheme_at_or_after(
-                    &normalized,
-                    Self::offset_from_utf16(&normalized, selected.end),
-                );
-                let abs_start = start + selected_start;
-                let abs_end = start + selected_end;
+                let rel = find_byte_range_from_utf16(&normalized, selected);
+                let abs_start = start + rel.start;
+                let abs_end = start + rel.end;
                 find.set_selection((abs_start < abs_end).then_some(abs_start), abs_end);
             }
             find.replaced_document = false;
-            let query_changed = find.field == FindField::Query;
+            let (field, query_changed) = (find.field, find.field == FindField::Query);
+            self.reset_find_geometry_if_empty(field);
             if query_changed {
                 self.refresh_find(true, Some(window), cx);
             } else {
@@ -617,11 +615,9 @@ impl EntityInputHandler for EditorView {
                     size(CARET_WIDTH, bounds.size.height),
                 ));
             }
-            let (bounds, shaped, scroll_x) = self.fresh_find_geometry(field, &value, window)?;
-            let offset = Self::offset_from_utf16(
-                &value,
-                range_utf16.start.min(value.encode_utf16().count()),
-            );
+            let (bounds, shaped, scroll_x) =
+                self.fresh_find_geometry(field, &value, true, window)?;
+            let offset = find_byte_range_from_utf16(&value, range_utf16).start;
             let max_x = (bounds.right() - CARET_WIDTH).max(bounds.left());
             let x =
                 (bounds.left() + shaped.x_for_index(offset) - scroll_x).clamp(bounds.left(), max_x);
@@ -686,7 +682,8 @@ impl EntityInputHandler for EditorView {
             if value.is_empty() {
                 return Some(0);
             }
-            let (bounds, shaped, scroll_x) = self.fresh_find_geometry(field, &value, window)?;
+            let (bounds, shaped, scroll_x) =
+                self.fresh_find_geometry(field, &value, false, window)?;
             let local_x = (point.x - bounds.left() + scroll_x).max(px(0.0));
             let offset = closest_grapheme_index(&shaped, &value, local_x);
             return Some(Self::offset_to_utf16(&value, offset));
@@ -715,7 +712,8 @@ impl EntityInputHandler for EditorView {
             if range.start >= range.end {
                 return Vec::new();
             }
-            let Some((bounds, shaped, scroll_x)) = self.fresh_find_geometry(field, &value, window)
+            let Some((bounds, shaped, scroll_x)) =
+                self.fresh_find_geometry(field, &value, true, window)
             else {
                 return Vec::new();
             };
