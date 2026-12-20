@@ -244,9 +244,22 @@ mod tests {
         save_to(&dir.0, id, "older draft").expect("save draft");
         let rec_dir = dir.0.join(RECOVERY_DIR);
         std::fs::create_dir_all(&rec_dir).expect("recovery dir");
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        crate::file::write_atomic(&rec_dir.join(format!("{id}.md")), b"newer recovery")
-            .expect("write recovery");
+        let recovery_file = rec_dir.join(format!("{id}.md"));
+        crate::file::write_atomic(&recovery_file, b"newer recovery").expect("write recovery");
+        let older_time = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let newer_time = UNIX_EPOCH + std::time::Duration::from_secs(1_000_060);
+        std::fs::File::options()
+            .write(true)
+            .open(draft_path(&dir.0, id))
+            .expect("open draft")
+            .set_modified(older_time)
+            .expect("set draft mtime");
+        std::fs::File::options()
+            .write(true)
+            .open(&recovery_file)
+            .expect("open recovery")
+            .set_modified(newer_time)
+            .expect("set recovery mtime");
         assert_eq!(read_from(&dir.0, id).expect("read newer"), "newer recovery");
     }
 }

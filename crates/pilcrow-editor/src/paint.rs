@@ -617,6 +617,7 @@ impl Render for EditorView {
                     self.anchor,
                 ))
             } else {
+                self.a11y_cache.borrow_mut().take();
                 None
             };
             let a11y_value = a11y_snapshot

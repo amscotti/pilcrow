@@ -224,8 +224,9 @@ fn paragraph_around(text: &str, at: usize) -> Range<usize> {
 /// Remove a pair when the caret is inside it, so a second press inside bold
 /// text takes the bold off instead of nesting another pair. Pairs are matched
 /// in order within the current paragraph while respecting backslash escapes,
-/// backtick code spans, and exact delimiter run lengths (so `*a **b** c*`
-/// matches the outer `*` pair instead of pairing with `**`).
+/// backtick code spans, and delimiter run lengths (`*a **b** c*` skips even
+/// `**` runs while `***word***` still matches the innermost `*` of each odd
+/// run).
 fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit> {
     let at = at.min(text.len());
     let para = paragraph_around(text, at);
@@ -235,35 +236,22 @@ fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit
     let close_bytes = close.as_bytes();
     let is_code_delim = open_bytes.iter().all(|&b| b == b'`');
     let skip_escapes = !is_code_delim;
-    let exact_open_byte = (open_bytes.len() == 1).then_some(open_bytes[0]);
-    let exact_close_byte = (close_bytes.len() == 1).then_some(close_bytes[0]);
+    let single_delim =
+        (open_bytes.len() == 1 && close_bytes == open_bytes).then_some(open_bytes[0]);
 
-    let matches_exact = |pos: usize, delim: &[u8], single_byte: Option<u8>| -> bool {
-        if !bytes[pos..].starts_with(delim) {
-            return false;
+    let run_len_at = |start: usize, byte: u8| -> usize {
+        let mut len = 0;
+        while start + len < bytes.len() && bytes[start + len] == byte {
+            len += 1;
         }
-        if let Some(b) = single_byte {
-            let prev_same = pos > 0 && bytes[pos - 1] == b;
-            let next_same = bytes.get(pos + 1) == Some(&b);
-            if prev_same || next_same {
-                return false;
-            }
-        }
-        true
+        len
     };
 
-    let skip_code_span = |start: usize| -> Option<usize> {
-        let mut tick_len = 0;
-        while start + tick_len < bytes.len() && bytes[start + tick_len] == b'`' {
-            tick_len += 1;
-        }
+    let code_span_end = |start: usize, tick_len: usize| -> Option<usize> {
         let mut j = start + tick_len;
         while j < bytes.len() {
             if bytes[j] == b'`' {
-                let mut run = 0;
-                while j + run < bytes.len() && bytes[j + run] == b'`' {
-                    run += 1;
-                }
+                let run = run_len_at(j, b'`');
                 if run == tick_len {
                     return Some(j + run);
                 }
@@ -288,15 +276,42 @@ fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit
             }
             continue;
         }
-        if !is_code_delim
-            && bytes[cursor] == b'`'
-            && let Some(end) = skip_code_span(cursor)
-        {
-            cursor = end;
+        if !is_code_delim && bytes[cursor] == b'`' {
+            let tick_len = run_len_at(cursor, b'`');
+            if let Some(end) = code_span_end(cursor, tick_len) {
+                cursor = end;
+            } else {
+                cursor += tick_len;
+            }
             continue;
         }
-        if let Some(rel_open) = open_pos {
-            if matches_exact(cursor, close_bytes, exact_close_byte) {
+        if let Some(delim_byte) = single_delim {
+            if bytes[cursor] == delim_byte {
+                let run = run_len_at(cursor, delim_byte);
+                if run % 2 == 1 {
+                    if let Some(rel_open) = open_pos {
+                        let start = para.start + rel_open;
+                        let inner_start = start + open.len();
+                        let close_at = para.start + cursor;
+                        if at >= inner_start && at <= close_at {
+                            let inner = &text[inner_start..close_at];
+                            let caret = (at.saturating_sub(open.len())).max(start);
+                            return Some(FormatEdit {
+                                range: start..close_at + close.len(),
+                                replacement: inner.to_owned(),
+                                after: Placement::Caret(caret),
+                            });
+                        }
+                        open_pos = None;
+                    } else {
+                        open_pos = Some(cursor + run - 1);
+                    }
+                }
+                cursor += run;
+                continue;
+            }
+        } else if let Some(rel_open) = open_pos {
+            if bytes[cursor..].starts_with(close_bytes) {
                 let start = para.start + rel_open;
                 let inner_start = start + open.len();
                 let close_at = para.start + cursor;
@@ -313,7 +328,7 @@ fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit
                 cursor += close_bytes.len();
                 continue;
             }
-        } else if matches_exact(cursor, open_bytes, exact_open_byte) {
+        } else if bytes[cursor..].starts_with(open_bytes) {
             open_pos = Some(cursor);
             cursor += open_bytes.len();
             continue;
@@ -939,5 +954,37 @@ mod tests {
         let real_open = mixed.rfind("*real*").unwrap();
         assert_eq!(e.range, real_open..real_open + 6);
         assert_eq!(e.replacement, "real");
+    }
+
+    #[test]
+    fn strip_at_skips_whole_unclosed_multi_backtick_run() {
+        let input = "`` *word* `";
+        let e = edit(input, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 3..9);
+        assert_eq!(e.replacement, "word");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        let with_span = "`` foo `bar` *real*";
+        let at = with_span.find("real").unwrap() + 2;
+        let e = edit(with_span, at, at, at, Command::Italic);
+        let real_open = with_span.rfind("*real*").unwrap();
+        assert_eq!(e.range, real_open..real_open + 6);
+        assert_eq!(e.replacement, "real");
+    }
+
+    #[test]
+    fn strip_at_toggles_italic_inside_bold_italic() {
+        let bold_italic = "***word***";
+        let e = edit(bold_italic, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 2..8);
+        assert_eq!(e.replacement, "word");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        let two = "***a*** ***b***";
+        let at = two.find('b').unwrap();
+        let e = edit(two, at, at, at, Command::Italic);
+        assert_eq!(e.range, 10..13);
+        assert_eq!(e.replacement, "b");
+        assert_eq!(e.after, Placement::Caret(10));
     }
 }
