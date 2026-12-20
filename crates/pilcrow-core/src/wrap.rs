@@ -523,6 +523,11 @@ pub(crate) fn wrap_into_from(
                 seg_start,
                 lines,
             );
+        } else if nl.is_some() {
+            lines.push(Line {
+                start: seg_start,
+                end: seg_start,
+            });
         }
         let Some(nl_at) = nl else {
             break;
@@ -1016,5 +1021,21 @@ mod tests {
             [Line { start: 0, end: 3 }, Line { start: 3, end: 7 }]
         );
         assert_eq!(next_boundary(text, 0), 3);
+    }
+
+    #[test]
+    fn wrap_into_from_preserves_empty_crlf_line() {
+        let m = simple();
+        let text = "a\r\n\r\nb";
+        let mut lines = Vec::new();
+        super::wrap_into_from(&m, text, None, BODY, 80.0, 0.0, true, &mut lines);
+        assert_eq!(
+            lines,
+            [
+                Line { start: 0, end: 1 },
+                Line { start: 3, end: 3 },
+                Line { start: 5, end: 6 },
+            ]
+        );
     }
 }

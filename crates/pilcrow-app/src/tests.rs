@@ -3298,3 +3298,36 @@ fn open_note_dialog_keeps_pristine_startup_blank_when_read_fails(cx: &mut TestAp
         .expect("read error window");
     assert!(has_error);
 }
+
+#[test]
+fn parse_launch_arg_accepts_any_non_flag_path() {
+    assert_eq!(
+        parse_launch_arg(std::ffi::OsStr::new("notes/draft.qmd")),
+        Some(PathBuf::from("notes/draft.qmd"))
+    );
+    assert_eq!(
+        parse_launch_arg(std::ffi::OsStr::new("notes/README")),
+        Some(PathBuf::from("notes/README"))
+    );
+    assert_eq!(parse_launch_arg(std::ffi::OsStr::new("")), None);
+    assert_eq!(parse_launch_arg(std::ffi::OsStr::new("--open")), None);
+    assert_eq!(parse_launch_arg(std::ffi::OsStr::new("-psn_0_1234")), None);
+}
+
+#[test]
+fn load_version_entries_counts_words_with_core_stats() {
+    let dir = TempDir::new();
+    let note = dir.join("note.md");
+    let content = "# Heading\n\n- one two\n日本語";
+    backups::snapshot(&dir.0, &note, content.as_bytes()).expect("snapshot");
+    let entries = overlays::load_version_entries(&dir.0, &note);
+    assert_eq!(entries.len(), 1);
+    let mut blocks = Vec::new();
+    pilcrow_core::scan_blocks(content, &mut blocks);
+    let expected = pilcrow_core::stats::count_words(content, &blocks);
+    assert!(
+        entries[0].summary.starts_with(&format!("{expected} words")),
+        "expected {expected} words, got {:?}",
+        entries[0].summary
+    );
+}

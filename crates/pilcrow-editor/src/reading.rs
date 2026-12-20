@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    ElementId, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveText, Role,
-    ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div, px,
+    Div, ElementId, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveText, Role,
+    ScrollHandle, SharedString, Stateful, StrikethroughStyle, StyledText, UnderlineStyle, div, px,
 };
 use pilcrow_core::inline::Kind as InlineKind;
 use pilcrow_core::{Block, BlockKind, display, export, style};
@@ -85,7 +85,7 @@ pub(crate) fn build_reading_highlights(
             }
         }
         for link in links {
-            if link.range.start <= a && b <= link.range.end {
+            if link.range.start <= a && b <= link.range.end && export::is_external_url(&link.url) {
                 styled = true;
                 style.color = Some(tokens.accent);
                 style.underline = Some(UnderlineStyle {
@@ -146,13 +146,13 @@ pub(crate) fn apply_checked_task_style(
 }
 
 pub(crate) fn page(
-    text: &str,
+    blocks: &[display::DisplayBlock],
     width: f32,
     focus: &FocusHandle,
     tokens: &Tokens,
     scroll: &ScrollHandle,
     scale: f32,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let mut page = div()
         .id("reading-page")
         .debug_selector(|| "reading-page".into())
@@ -167,8 +167,8 @@ pub(crate) fn page(
         .items_center()
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .py(px(40.0));
-    for (index, block) in display::blocks(text).into_iter().enumerate() {
+        .py(px(40.0 * scale));
+    for (index, block) in blocks.iter().enumerate() {
         let look = style::look_scaled(
             Block {
                 kind: block.kind,
@@ -201,8 +201,8 @@ pub(crate) fn page(
             let content = if block.text.is_empty() {
                 SharedString::from("").into_any_element()
             } else {
-                let styled =
-                    StyledText::new(SharedString::from(block.text)).with_highlights(highlights);
+                let styled = StyledText::new(SharedString::from(block.text.clone()))
+                    .with_highlights(highlights);
                 if click_ranges.is_empty() {
                     styled.into_any_element()
                 } else {
@@ -219,7 +219,7 @@ pub(crate) fn page(
                 }
             };
             let indent = if block.kind == BlockKind::ListItem {
-                look.indent + block.depth as f32 * 16.0
+                look.indent + block.depth as f32 * 16.0 * scale
             } else {
                 look.indent
             };
@@ -241,9 +241,9 @@ pub(crate) fn page(
             if block.kind == BlockKind::Code {
                 row = row
                     .bg(tokens.code_bg)
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(4.0))
+                    .px(px(12.0 * scale))
+                    .py(px(8.0 * scale))
+                    .rounded(px(4.0 * scale))
                     .text_color(tokens.mid);
             } else if block.kind == BlockKind::Quote {
                 row = row

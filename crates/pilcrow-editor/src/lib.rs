@@ -868,6 +868,10 @@ pub struct EditorView {
     /// Reading view draws the syntax-free display copy instead of the page.
     reading: bool,
     reading_scroll: ScrollHandle,
+    /// Cached reading-view display blocks keyed by buffer revision.
+    reading_cache: RefCell<Option<(u64, Rc<Vec<display::DisplayBlock>>)>>,
+    /// Cached AccessKit snapshot keyed by buffer revision and selection.
+    a11y_cache: RefCell<Option<a11y::A11yCache>>,
 }
 
 impl EventEmitter<EditorEvent> for EditorView {}
@@ -940,6 +944,8 @@ impl EditorView {
             last_find: None,
             reading: false,
             reading_scroll: ScrollHandle::new(),
+            reading_cache: RefCell::new(None),
+            a11y_cache: RefCell::new(None),
         };
         editor.schedule_spellcheck(cx);
         editor
@@ -1081,6 +1087,8 @@ impl EditorView {
         self.spell_revision = 0;
         self.spell_task = None;
         self.sentence_cache.borrow_mut().take();
+        self.reading_cache.borrow_mut().take();
+        self.a11y_cache.borrow_mut().take();
         if let Some(find) = self.find.as_mut() {
             find.matches.clear();
             find.active = None;
@@ -1728,10 +1736,34 @@ impl EditorView {
             let text = self.buffer.text();
             let mapped_caret =
                 map_caret_across_replacements(self.caret, &ranges, replacement.len());
-            let replaced = text_search::replace_ranges(text, &ranges, &replacement);
-            if replaced != text {
-                let old = text.to_owned();
-                self.replace_range(0..old.len(), &replaced, EditGroup::ReplaceAll, window, cx);
+            let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+                self.refresh_find(false, Some(window), cx);
+                return;
+            };
+            let span_start = first.start.min(text.len());
+            let span_end = last.end.min(text.len());
+            if span_start > span_end
+                || !text.is_char_boundary(span_start)
+                || !text.is_char_boundary(span_end)
+            {
+                self.refresh_find(false, Some(window), cx);
+                return;
+            }
+            let slice = &text[span_start..span_end];
+            let local_ranges: Vec<Range<usize>> = ranges
+                .iter()
+                .filter(|r| r.start >= span_start && r.end <= span_end && r.start <= r.end)
+                .map(|r| (r.start - span_start)..(r.end - span_start))
+                .collect();
+            let replaced = text_search::replace_ranges(slice, &local_ranges, &replacement);
+            if replaced != slice {
+                self.replace_range(
+                    span_start..span_end,
+                    &replaced,
+                    EditGroup::ReplaceAll,
+                    window,
+                    cx,
+                );
                 self.caret = boundary_at_or_before(self.buffer.text(), mapped_caret);
                 self.anchor = None;
                 self.desired_x = None;
@@ -1816,9 +1848,21 @@ impl EditorView {
         cx.notify();
     }
 
+    fn cached_display_blocks(&self) -> Rc<Vec<display::DisplayBlock>> {
+        let revision = self.buffer.revision();
+        if let Some((cached_rev, blocks)) = self.reading_cache.borrow().as_ref()
+            && *cached_rev == revision
+        {
+            return Rc::clone(blocks);
+        }
+        let blocks = Rc::new(display::blocks(self.buffer.text()));
+        *self.reading_cache.borrow_mut() = Some((revision, Rc::clone(&blocks)));
+        blocks
+    }
+
     fn toggle_reading(&mut self, _: &ToggleReading, window: &mut Window, cx: &mut Context<Self>) {
         let entering = !self.reading;
-        let display_blocks = display::blocks(self.buffer.text());
+        let display_blocks = self.cached_display_blocks();
         if entering {
             let doc_offset = if self.scroll <= 1.0 {
                 0
@@ -2803,6 +2847,19 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.move_line_by(delta, select, window, cx);
+    }
+
+    fn move_line_by(
+        &mut self,
+        delta: isize,
+        select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if delta == 0 {
+            return;
+        }
         let viewport = self
             .viewport()
             .map(|(_, height)| height)
@@ -2830,14 +2887,15 @@ impl EditorView {
         // Pick by document y rather than by offset, so a caret parked on a
         // rule or in a block gap still moves to the text line after it.
         let current_y = self.caret_band(layout).map_or(0.0, |(y, _)| y);
-        let target = if delta >= 0 {
-            stops.partition_point(|stop| stop.y <= current_y)
+        let target = if delta > 0 {
+            let first = stops.partition_point(|stop| stop.y <= current_y);
+            first
+                .saturating_add(delta.unsigned_abs() - 1)
+                .min(stops.len() - 1)
         } else {
-            stops
-                .partition_point(|stop| stop.y < current_y)
-                .saturating_sub(1)
-        }
-        .min(stops.len() - 1);
+            let before = stops.partition_point(|stop| stop.y < current_y);
+            before.saturating_sub(delta.unsigned_abs())
+        };
         let stop = stops[target];
         let desired_x = self.desired_x.unwrap_or_else(|| {
             self.column_x_for_offset(window, self.caret)
@@ -3351,12 +3409,11 @@ impl EditorView {
             .map(|bounds| {
                 ((bounds.size.height - HEAD_PX) / (LINE_HEIGHT * self.scale))
                     .floor()
-                    .clamp(1.0, 40.0) as usize
+                    .clamp(1.0, 40.0) as isize
             })
             .unwrap_or(20);
-        for _ in 0..step {
-            self.move_line(delta, select, window, cx);
-        }
+        let signed = if delta >= 0 { step } else { -step };
+        self.move_line_by(signed, select, window, cx);
     }
 
     fn select_line_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4701,6 +4758,7 @@ impl EditorView {
         mix(self.buffer.content_hash());
         mix(self.buffer.revision());
         mix(self.caret as u64);
+        mix(self.anchor.map_or(u64::MAX, |anchor| anchor as u64));
         mix(u64::from(self.scroll.to_bits()));
         for line in self.visible_lines() {
             mix(line.start as u64);

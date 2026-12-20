@@ -151,7 +151,7 @@ fn strip_quote_line(line: &str) -> &str {
     let Some(rest) = trimmed.strip_prefix('>') else {
         return line;
     };
-    rest.strip_prefix(' ').unwrap_or(rest)
+    rest.strip_prefix([' ', '\t']).unwrap_or(rest)
 }
 
 fn render_inline_html(source: &str) -> String {
@@ -394,7 +394,7 @@ ul, ol { padding-left: 1.25rem; }
 hr { border: 0; border-top: 1px solid #c4c4c0; margin: 2rem 0; }
 @media (prefers-color-scheme: dark) {
   body { background: #101011; color: #e6e6e3; }
-  a { color: #4c9aff; }
+  a { color: #529eff; }
   blockquote { border-color: #3c3c3f; color: #a0a0a0; }
   pre { background: #1e1e21; }
   p code, li code, blockquote code { background: #1e1e21; }

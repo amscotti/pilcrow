@@ -20,6 +20,10 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usi
             .collect();
     }
 
+    if needle.is_ascii() && text.is_ascii() {
+        return find_all_ascii_ci(text.as_bytes(), needle.as_bytes());
+    }
+
     let (folded, map) = fold_with_map(text);
     let folded_needle = needle.to_uppercase();
     if folded_needle.is_empty() {
@@ -39,6 +43,33 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usi
             found.push(original_start..original_end);
         }
         from = end.max(start + 1);
+    }
+    found
+}
+
+/// Zero-allocation non-overlapping ASCII case-insensitive search. Only called
+/// when both `text` and `needle` are pure ASCII, so every matched byte maps
+/// 1:1 back to a valid UTF-8 boundary with no Unicode expansion cases.
+fn find_all_ascii_ci(text: &[u8], needle: &[u8]) -> Vec<Range<usize>> {
+    let nlen = needle.len();
+    if nlen == 0 || text.len() < nlen {
+        return Vec::new();
+    }
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
+    let mut found = Vec::new();
+    let mut i = 0;
+    let limit = text.len() - nlen;
+    while i <= limit {
+        let byte = text[i];
+        if (byte == first_lower || byte == first_upper)
+            && text[i..i + nlen].eq_ignore_ascii_case(needle)
+        {
+            found.push(i..i + nlen);
+            i += nlen;
+        } else {
+            i += 1;
+        }
     }
     found
 }
@@ -168,5 +199,16 @@ mod tests {
         assert_eq!(next_index(&ranges, 0, false), Some(2));
         assert_eq!(next_index(&ranges, 6, false), Some(1));
         assert_eq!(next_index(&[], 0, true), None);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_non_overlapping_and_boundary_cases() {
+        assert_eq!(find_all("aAaAa", "aa", false), vec![0..2, 2..4]);
+        assert_eq!(find_all("hi", "hello", false), Vec::<Range<usize>>::new());
+        assert_eq!(find_all("abc", "", false), Vec::<Range<usize>>::new());
+        assert_eq!(find_all("Foo BAR baz", "bar", false), vec![4..7]);
+        // Non-ASCII haystack must still fall back to Unicode folding even for
+        // an ASCII needle so `ß` matches `ss`.
+        assert_eq!(find_all("straße SS", "ss", false), vec![4..6, 8..10]);
     }
 }

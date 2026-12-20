@@ -83,6 +83,18 @@ pub fn kinds(text: &str, out: &mut [Kind]) {
     scan(text.as_bytes(), out, &delims, 0, text.len(), 0);
 }
 
+/// Byte index after a backslash and the full UTF-8 character it escapes.
+fn skip_escaped(text: &[u8], slash: usize, limit: usize) -> usize {
+    let mut next = slash.saturating_add(1).min(limit);
+    if next < limit {
+        next += 1;
+        while next < limit && (text[next] & 0xC0) == 0x80 {
+            next += 1;
+        }
+    }
+    next
+}
+
 /// Scans `[from, to)` for spans, painting into `out` (which shares `text`'s
 /// indices). Nested spans are scanned inside out: the outer kind is painted
 /// over the whole range first and the inner scan overwrites the parts it
@@ -94,7 +106,7 @@ fn scan(text: &[u8], out: &mut [Kind], delims: &Delims, from: usize, to: usize, 
         work::bump(1);
         if text[i] == b'\\' {
             // An escaped delimiter is a character, not syntax.
-            i += 2;
+            i = skip_escaped(text, i, to);
             continue;
         }
 
@@ -321,7 +333,7 @@ impl Delims {
                             });
                             i = end;
                         }
-                        _ => i += 2,
+                        _ => i = skip_escaped(text, i, text.len()),
                     }
                 }
                 b'\n' | b'\r' => {
@@ -1245,5 +1257,20 @@ mod tests {
                 "{name}: malformed delimiters must stay literal"
             );
         }
+    }
+
+    #[test]
+    fn escaping_multibyte_chars_stays_on_utf8_boundaries() {
+        let text = "\\é *ok* \\😀 **bold**";
+        let mut got = vec![Kind::Plain; text.len()];
+        kinds(text, &mut got);
+        let ok_at = text.find("ok").unwrap();
+        assert_eq!(got[ok_at], Kind::Italic);
+        assert_eq!(got[ok_at + 1], Kind::Italic);
+        let bold_at = text.find("bold").unwrap();
+        assert_eq!(got[bold_at], Kind::Bold);
+        // Backslash and escaped multibyte chars stay plain, never panicking.
+        assert_eq!(got[text.find('é').unwrap()], Kind::Plain);
+        assert_eq!(got[text.find('😀').unwrap()], Kind::Plain);
     }
 }

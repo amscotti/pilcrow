@@ -112,6 +112,9 @@ fn prune(directory: &Path) {
         } else if age <= KEEP_HOURS * HOUR_MS {
             if !hours.contains(&hour) {
                 hours.push(hour);
+                if !days.contains(&day) {
+                    days.push(day);
+                }
                 keep.push(path.clone());
             }
         } else if age <= KEEP_DAYS * DAY_MS && !days.contains(&day) {
@@ -286,5 +289,34 @@ mod tests {
         assert_eq!(std::fs::read(&kept[1]).expect("read"), b"third");
         assert_eq!(std::fs::read(&kept[2]).expect("read"), b"second");
         assert_eq!(std::fs::read(&kept[3]).expect("read"), b"old-late");
+    }
+
+    #[test]
+    fn hourly_kept_snapshot_blocks_extra_daily_duplicate_after_24h() {
+        let dir = TempDir::new();
+        let note = dir.0.join("note.md");
+        // Both older snapshots fall on day 10; newest is on day 11 (25h later).
+        let day10 = 10 * DAY_MS;
+        let same_day_old = day10 + HOUR_MS; // > 24h old relative to newest
+        let same_day_hourly = day10 + 12 * HOUR_MS; // <= 24h old, kept by hourly bucket
+        let newest = day10 + 25 * HOUR_MS;
+        snapshot_at(&dir.0, &note, b"old-daily", same_day_old).expect("old daily");
+        snapshot_at(&dir.0, &note, b"hourly", same_day_hourly).expect("hourly");
+        snapshot_at(&dir.0, &note, b"latest", newest).expect("latest");
+        snapshot_at(&dir.0, &note, b"latest-2", newest + 1_000).expect("latest-2");
+        snapshot_at(&dir.0, &note, b"latest-3", newest + 2_000).expect("latest-3");
+
+        let kept = versions(&dir.0, &note);
+        assert_eq!(
+            kept.len(),
+            4,
+            "hourly snapshot on day 10 should satisfy day 10 retention: {kept:?}"
+        );
+        assert!(kept.iter().any(|p| std::fs::read(p).unwrap() == b"hourly"));
+        assert!(
+            !kept
+                .iter()
+                .any(|p| std::fs::read(p).unwrap() == b"old-daily")
+        );
     }
 }

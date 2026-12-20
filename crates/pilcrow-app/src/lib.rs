@@ -99,7 +99,7 @@ struct StartupBlank(Option<WindowHandle<NoteWindow>>);
 
 impl Global for StartupBlank {}
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ActiveEditorModes {
     focus: Option<MenuFocus>,
     typewriter: bool,
@@ -538,11 +538,15 @@ impl NoteWindow {
         });
         let typewriter = view.typewriter_enabled();
         let reading = view.view_state().3;
-        cx.set_global(ActiveEditorModes {
+        let next = ActiveEditorModes {
             focus,
             typewriter,
             reading,
-        });
+        };
+        if cx.try_global::<ActiveEditorModes>().copied() == Some(next) {
+            return;
+        }
+        cx.set_global(next);
         install_menus(cx);
     }
 
@@ -2227,7 +2231,7 @@ fn write_clipboard_fallback(cx: &mut App, clipboard: Vec<String>) {
         eprintln!("pilcrow: copied unsaved note text to the clipboard");
     } else {
         eprintln!(
-            "pilcrow: recovery files failed; clipboard fallback is off                  (set PILCROW_RECOVERY_CLIPBOARD=1 to allow it)"
+            "pilcrow: recovery files failed; clipboard fallback is off (set PILCROW_RECOVERY_CLIPBOARD=1 to allow it)"
         );
     }
 }
@@ -2826,22 +2830,14 @@ fn launch_path() -> Option<PathBuf> {
     {
         return Some(path);
     }
-    let path = PathBuf::from(std::env::args_os().nth(1)?);
-    if path.as_os_str().to_string_lossy().starts_with('-') {
+    parse_launch_arg(&std::env::args_os().nth(1)?)
+}
+
+fn parse_launch_arg(arg: &std::ffi::OsStr) -> Option<PathBuf> {
+    if arg.is_empty() || arg.to_string_lossy().starts_with('-') {
         return None;
     }
-    let is_markdown = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("md")
-                || extension.eq_ignore_ascii_case("markdown")
-                || extension.eq_ignore_ascii_case("mdown")
-                || extension.eq_ignore_ascii_case("mkd")
-                || extension.eq_ignore_ascii_case("txt")
-                || extension.eq_ignore_ascii_case("text")
-        });
-    is_markdown.then_some(path)
+    Some(PathBuf::from(arg))
 }
 
 /// Read the launch note before the event loop starts.

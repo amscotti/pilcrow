@@ -52,7 +52,7 @@ pub fn dark() -> Tokens {
         mid: hex(0x838383),
         dim: hex(0x8A8A8A),
         rule: hex(0x3C3C3F),
-        accent: hex(0x4C9AFF),
+        accent: hex(0x529EFF),
         selection: hex(0x20344F),
         code_bg: hex(0x1E1E21),
         spell: hex(0xE0655B),
@@ -188,9 +188,18 @@ mod tests {
 
     #[test]
     fn accent_clears_normal_text() {
-        let tokens = light();
-        assert!(contrast_ratio(tokens.accent, tokens.paper) >= 4.5);
-        assert!(contrast_ratio(tokens.accent, tokens.selection) >= 4.5);
+        for (name, tokens) in themes() {
+            let on_paper = contrast_ratio(tokens.accent, tokens.paper);
+            assert!(
+                on_paper >= 4.5,
+                "{name} accent on paper contrast was {on_paper:.2}:1"
+            );
+            let on_selection = contrast_ratio(tokens.accent, tokens.selection);
+            assert!(
+                on_selection >= 4.5,
+                "{name} accent on selection contrast was {on_selection:.2}:1"
+            );
+        }
     }
 
     #[test]

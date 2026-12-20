@@ -7,8 +7,9 @@
 //! quote lines, and a line indented under a list item. Fenced code and
 //! frontmatter are the only blocks that span lines by their own syntax.
 //!
-//! Only `\n` separates lines. A `\r` before it is content at this layer; the
-//! loader normalises CRLF before the document reaches the editor.
+//! Only `\n` separates lines. A `\r` before it is content at this layer
+//! (`file::read` and input handlers normalise CRLF on the way in, while
+//! [`Buffer::new`](crate::buffer::Buffer::new) stores bytes as given).
 
 /// What a block looks like to the layout and the reading copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,7 +380,10 @@ impl Scanner {
             marker: 0,
         };
 
-        if first_line && trimmed == b"---" && frontmatter_closes(bytes, nl + 1) {
+        if first_line
+            && trimmed == b"---"
+            && frontmatter_closes(bytes, nl.saturating_add(1).min(bytes.len()))
+        {
             self.in_front = true;
         }
 

@@ -4,29 +4,73 @@
 //! not publish a second node. These helpers keep character/UTF-8 conversion in
 //! one place for the tree and for incoming actions.
 
-use gpui::{A11ySubtreeBuilder, Role, accesskit};
+use std::rc::Rc;
 
-/// Publish the document as one AccessKit text run and select the caret and
-/// anchor on it.
-pub(crate) fn publish_text_run(
-    builder: &mut A11ySubtreeBuilder,
-    text: &str,
-    caret: usize,
-    anchor: Option<usize>,
-) {
-    let (lengths, focus_index, anchor_index) = text_metrics(text, caret, anchor);
+use gpui::{A11ySubtreeBuilder, Role, SharedString, accesskit};
+
+/// Cached AccessKit snapshot keyed by buffer revision and selection so
+/// unchanged frames do not clone the document or recompute character lengths.
+#[derive(Clone, Debug)]
+pub(crate) struct A11yCache {
+    pub(crate) revision: u64,
+    pub(crate) value: SharedString,
+    pub(crate) lengths: Rc<Vec<u8>>,
+    pub(crate) caret: usize,
+    pub(crate) anchor: Option<usize>,
+    pub(crate) focus_index: usize,
+    pub(crate) anchor_index: usize,
+}
+
+impl A11yCache {
+    pub(crate) fn refresh(
+        slot: &mut Option<Self>,
+        revision: u64,
+        text: &str,
+        caret: usize,
+        anchor: Option<usize>,
+    ) -> Self {
+        if let Some(cached) = slot.as_mut()
+            && cached.revision == revision
+        {
+            if cached.caret != caret || cached.anchor != anchor {
+                let (focus_index, anchor_index) = selection_indices(text, caret, anchor);
+                cached.caret = caret;
+                cached.anchor = anchor;
+                cached.focus_index = focus_index;
+                cached.anchor_index = anchor_index;
+            }
+            return cached.clone();
+        }
+        let (lengths, focus_index, anchor_index) = text_metrics(text, caret, anchor);
+        let built = Self {
+            revision,
+            value: SharedString::from(text.to_owned()),
+            lengths: Rc::new(lengths),
+            caret,
+            anchor,
+            focus_index,
+            anchor_index,
+        };
+        *slot = Some(built.clone());
+        built
+    }
+}
+
+/// Publish the cached document snapshot as one AccessKit text run and select
+/// the caret and anchor on it.
+pub(crate) fn publish_text_run(builder: &mut A11ySubtreeBuilder, snapshot: &A11yCache) {
     let mut run = accesskit::Node::new(Role::TextRun);
-    run.set_value(text.to_owned());
-    run.set_character_lengths(lengths);
+    run.set_value(snapshot.value.as_ref());
+    run.set_character_lengths(snapshot.lengths.as_slice());
     let run_id = builder.synthetic_node_id(0);
     builder.push_child(run_id, run);
     let caret = accesskit::TextPosition {
         node: run_id,
-        character_index: focus_index,
+        character_index: snapshot.focus_index,
     };
     let anchor = accesskit::TextPosition {
         node: run_id,
-        character_index: anchor_index,
+        character_index: snapshot.anchor_index,
     };
     builder
         .parent_node()
@@ -34,7 +78,7 @@ pub(crate) fn publish_text_run(
             anchor,
             focus: caret,
         });
-    builder.parent_node().set_value(text.to_owned());
+    builder.parent_node().set_value(snapshot.value.as_ref());
 }
 
 /// Convert an AccessKit character index to a UTF-8 byte offset.
@@ -44,18 +88,26 @@ pub(crate) fn byte_for_character(text: &str, character: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+fn selection_indices(text: &str, caret: usize, anchor: Option<usize>) -> (usize, usize) {
+    let caret = pilcrow_core::boundary_at_or_before(text, caret);
+    let anchor = pilcrow_core::boundary_at_or_before(text, anchor.unwrap_or(caret));
+    (
+        text[..caret].chars().count(),
+        text[..anchor].chars().count(),
+    )
+}
+
 /// Character lengths and selection positions for an AccessKit text run.
 pub(crate) fn text_metrics(
     text: &str,
     caret: usize,
     anchor: Option<usize>,
 ) -> (Vec<u8>, usize, usize) {
-    let caret = pilcrow_core::boundary_at_or_before(text, caret);
-    let anchor = pilcrow_core::boundary_at_or_before(text, anchor.unwrap_or(caret));
+    let (focus_index, anchor_index) = selection_indices(text, caret, anchor);
     (
         text.chars().map(|ch| ch.len_utf8() as u8).collect(),
-        text[..caret].chars().count(),
-        text[..anchor].chars().count(),
+        focus_index,
+        anchor_index,
     )
 }
 
@@ -80,5 +132,24 @@ mod tests {
         assert_eq!(anchor, 3);
         assert_eq!(byte_for_character(text, 2), 4);
         assert_eq!(byte_for_character(text, 99), text.len());
+    }
+
+    #[test]
+    fn cache_reuses_buffers_across_selection_moves_and_rebuilds_on_revision() {
+        let mut slot = None;
+        let first = A11yCache::refresh(&mut slot, 1, "aに😀", 4, None);
+        assert_eq!(first.focus_index, 2);
+        assert_eq!(first.anchor_index, 2);
+
+        let moved = A11yCache::refresh(&mut slot, 1, "aに😀", 1, Some(4));
+        assert!(Rc::ptr_eq(&first.lengths, &moved.lengths));
+        assert_eq!(moved.value, first.value);
+        assert_eq!(moved.focus_index, 1);
+        assert_eq!(moved.anchor_index, 2);
+
+        let rebuilt = A11yCache::refresh(&mut slot, 2, "next", 4, None);
+        assert!(!Rc::ptr_eq(&first.lengths, &rebuilt.lengths));
+        assert_eq!(rebuilt.value.as_ref(), "next");
+        assert_eq!(rebuilt.focus_index, 4);
     }
 }

@@ -223,31 +223,105 @@ fn paragraph_around(text: &str, at: usize) -> Range<usize> {
 
 /// Remove a pair when the caret is inside it, so a second press inside bold
 /// text takes the bold off instead of nesting another pair. Pairs are matched
-/// in order within the current paragraph so a closing marker of an earlier
-/// span is never paired with the opening marker of a later one.
+/// in order within the current paragraph while respecting backslash escapes,
+/// backtick code spans, and exact delimiter run lengths (so `*a **b** c*`
+/// matches the outer `*` pair instead of pairing with `**`).
 fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit> {
     let at = at.min(text.len());
     let para = paragraph_around(text, at);
     let slice = &text[para.clone()];
-    let mut cursor = 0;
-    while let Some(rel_open) = slice[cursor..].find(open) {
-        let start = para.start + cursor + rel_open;
-        let inner_start = start + open.len();
-        let after_open = cursor + rel_open + open.len();
-        let Some(rel_close) = slice[after_open..].find(close) else {
-            break;
-        };
-        let close_at = para.start + after_open + rel_close;
-        if at >= inner_start && at <= close_at {
-            let inner = &text[inner_start..close_at];
-            let caret = (at.saturating_sub(open.len())).max(start);
-            return Some(FormatEdit {
-                range: start..close_at + close.len(),
-                replacement: inner.to_owned(),
-                after: Placement::Caret(caret),
-            });
+    let bytes = slice.as_bytes();
+    let open_bytes = open.as_bytes();
+    let close_bytes = close.as_bytes();
+    let is_code_delim = open_bytes.iter().all(|&b| b == b'`');
+    let skip_escapes = !is_code_delim;
+    let exact_open_byte = (open_bytes.len() == 1).then_some(open_bytes[0]);
+    let exact_close_byte = (close_bytes.len() == 1).then_some(close_bytes[0]);
+
+    let matches_exact = |pos: usize, delim: &[u8], single_byte: Option<u8>| -> bool {
+        if !bytes[pos..].starts_with(delim) {
+            return false;
         }
-        cursor = after_open + rel_close + close.len();
+        if let Some(b) = single_byte {
+            let prev_same = pos > 0 && bytes[pos - 1] == b;
+            let next_same = bytes.get(pos + 1) == Some(&b);
+            if prev_same || next_same {
+                return false;
+            }
+        }
+        true
+    };
+
+    let skip_code_span = |start: usize| -> Option<usize> {
+        let mut tick_len = 0;
+        while start + tick_len < bytes.len() && bytes[start + tick_len] == b'`' {
+            tick_len += 1;
+        }
+        let mut j = start + tick_len;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let mut run = 0;
+                while j + run < bytes.len() && bytes[j + run] == b'`' {
+                    run += 1;
+                }
+                if run == tick_len {
+                    return Some(j + run);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    };
+
+    let mut cursor = 0;
+    let mut open_pos: Option<usize> = None;
+    while cursor < bytes.len() {
+        if skip_escapes && bytes[cursor] == b'\\' {
+            cursor = (cursor + 1).min(bytes.len());
+            if cursor < bytes.len() {
+                cursor += 1;
+                while cursor < bytes.len() && (bytes[cursor] & 0xC0) == 0x80 {
+                    cursor += 1;
+                }
+            }
+            continue;
+        }
+        if !is_code_delim
+            && bytes[cursor] == b'`'
+            && let Some(end) = skip_code_span(cursor)
+        {
+            cursor = end;
+            continue;
+        }
+        if let Some(rel_open) = open_pos {
+            if matches_exact(cursor, close_bytes, exact_close_byte) {
+                let start = para.start + rel_open;
+                let inner_start = start + open.len();
+                let close_at = para.start + cursor;
+                if at >= inner_start && at <= close_at {
+                    let inner = &text[inner_start..close_at];
+                    let caret = (at.saturating_sub(open.len())).max(start);
+                    return Some(FormatEdit {
+                        range: start..close_at + close.len(),
+                        replacement: inner.to_owned(),
+                        after: Placement::Caret(caret),
+                    });
+                }
+                open_pos = None;
+                cursor += close_bytes.len();
+                continue;
+            }
+        } else if matches_exact(cursor, open_bytes, exact_open_byte) {
+            open_pos = Some(cursor);
+            cursor += open_bytes.len();
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && (bytes[cursor] & 0xC0) == 0x80 {
+            cursor += 1;
+        }
     }
     None
 }
@@ -847,5 +921,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn strip_at_handles_nested_bold_escapes_and_code_spans() {
+        // Outer italic containing bold strips the outer single `*` pair.
+        let nested = "*a **b** c*";
+        let e = edit(nested, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 0..nested.len());
+        assert_eq!(e.replacement, "a **b** c");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        // Escaped `\*` and inline code `` `*x*` `` are skipped when matching `*`.
+        let mixed = "\\*lit `*x*` *real*";
+        let at = mixed.find("real").unwrap() + 2;
+        let e = edit(mixed, at, at, at, Command::Italic);
+        let real_open = mixed.rfind("*real*").unwrap();
+        assert_eq!(e.range, real_open..real_open + 6);
+        assert_eq!(e.replacement, "real");
     }
 }

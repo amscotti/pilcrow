@@ -40,8 +40,9 @@ pub fn right_for(window_width: f32, page: Page) -> f32 {
     window_width - page.margin - page.column
 }
 
-/// The smallest window width that leaves at least 24 pt to the right of the
-/// measured column while keeping the plan's 720 pt floor.
+/// The smallest window width that leaves at least 32 pt to the right of the
+/// measured column (8 pt headroom above [`fits`]'s 24 pt floor) while keeping
+/// the plan's 720 pt minimum.
 pub fn min_width_for(column: f32) -> f32 {
     ((column + 32.0) / 0.83).max(720.0)
 }

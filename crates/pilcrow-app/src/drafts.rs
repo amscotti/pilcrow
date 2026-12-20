@@ -60,11 +60,19 @@ pub fn save_to(root: &Path, id: &str, text: &str) -> Result<()> {
 
 pub fn read_from(root: &Path, id: &str) -> Result<String> {
     let primary = draft_path(root, id);
-    let path = if primary.exists() {
-        primary
-    } else {
-        let fallback = recovery_path(root, id);
-        if fallback.exists() { fallback } else { primary }
+    let fallback = recovery_path(root, id);
+    let path = match (
+        std::fs::metadata(&primary).ok(),
+        std::fs::metadata(&fallback).ok(),
+    ) {
+        (Some(p_meta), Some(f_meta)) => {
+            let p_mod = p_meta.modified().unwrap_or(UNIX_EPOCH);
+            let f_mod = f_meta.modified().unwrap_or(UNIX_EPOCH);
+            if f_mod > p_mod { fallback } else { primary }
+        }
+        (Some(_), None) => primary,
+        (None, Some(_)) => fallback,
+        (None, None) => primary,
     };
     let bytes = crate::file::read_bounded(&path, crate::file::MAX_NOTE_BYTES)
         .with_context(|| format!("could not read draft {}", path.display()))?;
@@ -227,5 +235,18 @@ mod tests {
     #[test]
     fn a_missing_root_has_no_drafts() {
         assert!(list_from(Path::new("/nonexistent/pilcrow")).is_empty());
+    }
+
+    #[test]
+    fn read_from_prefers_newer_recovery_over_older_draft() {
+        let dir = TempDir::new();
+        let id = "shared-id";
+        save_to(&dir.0, id, "older draft").expect("save draft");
+        let rec_dir = dir.0.join(RECOVERY_DIR);
+        std::fs::create_dir_all(&rec_dir).expect("recovery dir");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        crate::file::write_atomic(&rec_dir.join(format!("{id}.md")), b"newer recovery")
+            .expect("write recovery");
+        assert_eq!(read_from(&dir.0, id).expect("read newer"), "newer recovery");
     }
 }
