@@ -1,8 +1,8 @@
 //! The type scale for the writing page.
 //!
-//! The body size and leading are the plan's provisional values until IBM Plex
-//! Mono is bundled. The measure and head height are shared with the page
-//! geometry so the editor and the design system cannot drift.
+//! The body size and leading are paired with the bundled IBM Plex Mono face.
+//! The measure and head height are shared with the page geometry so the editor
+//! and the design system cannot drift.
 
 /// Monospace body size in points.
 pub const BODY_SIZE: f32 = 16.0;

@@ -55,7 +55,7 @@ fn quote_prefix_len(line: &[u8]) -> usize {
         return 0;
     }
     i += 1;
-    if line.get(i) == Some(&b' ') {
+    if matches!(line.get(i), Some(b' ' | b'\t')) {
         i += 1;
     }
     i
@@ -2318,5 +2318,13 @@ mod tests {
         let fresh = build(text, &blocks, 140.0);
         assert_eq!(layout.lines(), fresh.lines());
         assert!(close(layout.total(), fresh.total()));
+    }
+
+    #[test]
+    fn quote_prefix_len_accepts_tab_after_marker() {
+        assert_eq!(super::quote_prefix_len(b">\ttext"), 2);
+        assert_eq!(super::quote_prefix_len(b"  >\ttext"), 4);
+        assert_eq!(super::quote_prefix_len(b"> text"), 2);
+        assert_eq!(super::quote_prefix_len(b"plain"), 0);
     }
 }

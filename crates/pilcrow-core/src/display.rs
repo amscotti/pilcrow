@@ -201,7 +201,7 @@ fn strip_quote_line(line: &str) -> &str {
     let Some(rest) = trimmed.strip_prefix('>') else {
         return line;
     };
-    rest.strip_prefix(' ').unwrap_or(rest)
+    rest.strip_prefix([' ', '\t']).unwrap_or(rest)
 }
 
 /// Remove inline syntax while preserving styled byte spans and link metadata.
@@ -487,5 +487,12 @@ mod tests {
                 kind: InlineKind::Strike,
             }]
         );
+    }
+
+    #[test]
+    fn strip_quote_line_accepts_tab_after_marker() {
+        assert_eq!(strip_quote_line(">\tquoted"), "quoted");
+        assert_eq!(strip_quote_line("  >\tquoted"), "quoted");
+        assert_eq!(strip_quote_line("> quoted"), "quoted");
     }
 }

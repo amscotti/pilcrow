@@ -223,31 +223,133 @@ fn paragraph_around(text: &str, at: usize) -> Range<usize> {
 
 /// Remove a pair when the caret is inside it, so a second press inside bold
 /// text takes the bold off instead of nesting another pair. Pairs are matched
-/// in order within the current paragraph so a closing marker of an earlier
-/// span is never paired with the opening marker of a later one.
+/// in order within the current paragraph while respecting backslash escapes,
+/// backtick code spans, and delimiter run lengths (`*a **b** c*` skips even
+/// `**` runs while `***word***` still matches the innermost `*` of each odd
+/// run).
 fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit> {
     let at = at.min(text.len());
     let para = paragraph_around(text, at);
     let slice = &text[para.clone()];
-    let mut cursor = 0;
-    while let Some(rel_open) = slice[cursor..].find(open) {
-        let start = para.start + cursor + rel_open;
-        let inner_start = start + open.len();
-        let after_open = cursor + rel_open + open.len();
-        let Some(rel_close) = slice[after_open..].find(close) else {
-            break;
-        };
-        let close_at = para.start + after_open + rel_close;
-        if at >= inner_start && at <= close_at {
-            let inner = &text[inner_start..close_at];
-            let caret = (at.saturating_sub(open.len())).max(start);
-            return Some(FormatEdit {
-                range: start..close_at + close.len(),
-                replacement: inner.to_owned(),
-                after: Placement::Caret(caret),
-            });
+    let bytes = slice.as_bytes();
+    let open_bytes = open.as_bytes();
+    let close_bytes = close.as_bytes();
+    let is_code_delim = open_bytes.iter().all(|&b| b == b'`');
+    let skip_escapes = !is_code_delim;
+    let single_delim =
+        (open_bytes.len() == 1 && close_bytes == open_bytes).then_some(open_bytes[0]);
+
+    let run_len_at = |start: usize, byte: u8| -> usize {
+        let mut len = 0;
+        while start + len < bytes.len() && bytes[start + len] == byte {
+            len += 1;
         }
-        cursor = after_open + rel_close + close.len();
+        len
+    };
+
+    let code_span_end = |start: usize, tick_len: usize| -> Option<usize> {
+        let mut j = start + tick_len;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run = run_len_at(j, b'`');
+                if run == tick_len {
+                    return Some(j + run);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    };
+
+    let mut cursor = 0;
+    let mut open_pos: Option<usize> = None;
+    while cursor < bytes.len() {
+        if skip_escapes && bytes[cursor] == b'\\' {
+            cursor = (cursor + 1).min(bytes.len());
+            if cursor < bytes.len() {
+                cursor += 1;
+                while cursor < bytes.len() && (bytes[cursor] & 0xC0) == 0x80 {
+                    cursor += 1;
+                }
+            }
+            continue;
+        }
+        if !is_code_delim && bytes[cursor] == b'`' {
+            let tick_len = run_len_at(cursor, b'`');
+            if let Some(end) = code_span_end(cursor, tick_len) {
+                cursor = end;
+            } else {
+                cursor += tick_len;
+            }
+            continue;
+        }
+        if let Some(delim_byte) = single_delim {
+            if bytes[cursor] == delim_byte {
+                let run = run_len_at(cursor, delim_byte);
+                if run % 2 == 1 {
+                    if let Some(rel_open) = open_pos {
+                        let start = para.start + rel_open;
+                        let inner_start = start + open.len();
+                        let close_at = para.start + cursor;
+                        if at >= inner_start && at <= close_at {
+                            let inner = &text[inner_start..close_at];
+                            let caret = (at.saturating_sub(open.len())).max(start);
+                            return Some(FormatEdit {
+                                range: start..close_at + close.len(),
+                                replacement: inner.to_owned(),
+                                after: Placement::Caret(caret),
+                            });
+                        }
+                        open_pos = None;
+                    } else {
+                        open_pos = Some(cursor + run - 1);
+                    }
+                } else if open_pos.is_none()
+                    && run >= 2
+                    && at > para.start + cursor
+                    && at < para.start + cursor + run
+                    && (at - (para.start + cursor)) % 2 == 1
+                    && (!is_code_delim || code_span_end(cursor, run).is_none())
+                {
+                    let start = at - 1;
+                    return Some(FormatEdit {
+                        range: start..at + 1,
+                        replacement: String::new(),
+                        after: Placement::Caret(start),
+                    });
+                }
+                cursor += run;
+                continue;
+            }
+        } else if let Some(rel_open) = open_pos {
+            if bytes[cursor..].starts_with(close_bytes) {
+                let start = para.start + rel_open;
+                let inner_start = start + open.len();
+                let close_at = para.start + cursor;
+                if at >= inner_start && at <= close_at {
+                    let inner = &text[inner_start..close_at];
+                    let caret = (at.saturating_sub(open.len())).max(start);
+                    return Some(FormatEdit {
+                        range: start..close_at + close.len(),
+                        replacement: inner.to_owned(),
+                        after: Placement::Caret(caret),
+                    });
+                }
+                open_pos = None;
+                cursor += close_bytes.len();
+                continue;
+            }
+        } else if bytes[cursor..].starts_with(open_bytes) {
+            open_pos = Some(cursor);
+            cursor += open_bytes.len();
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && (bytes[cursor] & 0xC0) == 0x80 {
+            cursor += 1;
+        }
     }
     None
 }
@@ -847,5 +949,136 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn strip_at_handles_nested_bold_escapes_and_code_spans() {
+        // Outer italic containing bold strips the outer single `*` pair.
+        let nested = "*a **b** c*";
+        let e = edit(nested, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 0..nested.len());
+        assert_eq!(e.replacement, "a **b** c");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        // Escaped `\*` and inline code `` `*x*` `` are skipped when matching `*`.
+        let mixed = "\\*lit `*x*` *real*";
+        let at = mixed.find("real").unwrap() + 2;
+        let e = edit(mixed, at, at, at, Command::Italic);
+        let real_open = mixed.rfind("*real*").unwrap();
+        assert_eq!(e.range, real_open..real_open + 6);
+        assert_eq!(e.replacement, "real");
+    }
+
+    #[test]
+    fn strip_at_skips_whole_unclosed_multi_backtick_run() {
+        let input = "`` *word* `";
+        let e = edit(input, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 3..9);
+        assert_eq!(e.replacement, "word");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        let with_span = "`` foo `bar` *real*";
+        let at = with_span.find("real").unwrap() + 2;
+        let e = edit(with_span, at, at, at, Command::Italic);
+        let real_open = with_span.rfind("*real*").unwrap();
+        assert_eq!(e.range, real_open..real_open + 6);
+        assert_eq!(e.replacement, "real");
+    }
+
+    #[test]
+    fn strip_at_toggles_italic_inside_bold_italic() {
+        let bold_italic = "***word***";
+        let e = edit(bold_italic, 5, 5, 5, Command::Italic);
+        assert_eq!(e.range, 2..8);
+        assert_eq!(e.replacement, "word");
+        assert_eq!(e.after, Placement::Caret(4));
+
+        let two = "***a*** ***b***";
+        let at = two.find('b').unwrap();
+        let e = edit(two, at, at, at, Command::Italic);
+        assert_eq!(e.range, 10..13);
+        assert_eq!(e.replacement, "b");
+        assert_eq!(e.after, Placement::Caret(10));
+    }
+
+    #[test]
+    fn double_pressing_italic_or_code_on_collapsed_caret_toggles_empty_pair_off() {
+        // Standalone Italic on empty text: "" -> "__" (caret 1) -> "" (caret 0).
+        let first = edit("", 0, 0, 0, Command::Italic);
+        assert_eq!(first.replacement, "__");
+        assert_eq!(first.after, Placement::Caret(1));
+        let second = edit("__", 1, 1, 1, Command::Italic);
+        assert_eq!(second.range, 0..2);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(0));
+
+        // Intraword Italic: "keyword" (caret 3) -> "key**word" (caret 4) -> "keyword" (caret 3).
+        let first = edit("keyword", 3, 3, 3, Command::Italic);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(4));
+        let second = edit("key**word", 4, 4, 4, Command::Italic);
+        assert_eq!(second.range, 3..5);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(3));
+
+        // Standalone Code on empty text: "" -> "``" (caret 1) -> "" (caret 0).
+        let first = edit("", 0, 0, 0, Command::Code);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(1));
+        let second = edit("``", 1, 1, 1, Command::Code);
+        assert_eq!(second.range, 0..2);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(0));
+
+        // Double-backtick closed span is not treated as an empty single-backtick pair.
+        let closed = edit("``x``", 1, 1, 1, Command::Code);
+        assert_eq!(closed.range, 1..1);
+        assert_eq!(closed.replacement, "``");
+    }
+
+    #[test]
+    fn double_pressing_italic_or_code_at_bold_and_double_backtick_boundaries_toggles_off() {
+        // End inside bold word: "**foo**" (caret 5) -> "**foo****" (6) -> "**foo**" (5).
+        let first = edit("**foo**", 5, 5, 5, Command::Italic);
+        assert_eq!(first.range, 5..5);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(6));
+        let second = edit("**foo****", 6, 6, 6, Command::Italic);
+        assert_eq!(second.range, 5..7);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(5));
+
+        // Start inside bold word: "**foo**" (caret 2) -> "****foo**" (3) -> "**foo**" (2).
+        let first = edit("**foo**", 2, 2, 2, Command::Italic);
+        assert_eq!(first.range, 2..2);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(3));
+        let second = edit("****foo**", 3, 3, 3, Command::Italic);
+        assert_eq!(second.range, 2..4);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(2));
+
+        // Empty bold midpoint (caret 2 in "****") is not stripped by Italic.
+        let mid = edit("****", 2, 2, 2, Command::Italic);
+        assert_eq!(mid.range, 2..2);
+
+        // End and start inside double-backtick span: Code twice toggles cleanly back.
+        let first = edit("``foo``", 5, 5, 5, Command::Code);
+        assert_eq!(first.range, 5..5);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(6));
+        let second = edit("``foo````", 6, 6, 6, Command::Code);
+        assert_eq!(second.range, 5..7);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(5));
+
+        let first = edit("``foo``", 2, 2, 2, Command::Code);
+        assert_eq!(first.range, 2..2);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(3));
+        let second = edit("````foo``", 3, 3, 3, Command::Code);
+        assert_eq!(second.range, 2..4);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(2));
     }
 }

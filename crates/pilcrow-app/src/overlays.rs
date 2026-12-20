@@ -218,7 +218,9 @@ pub(crate) fn load_version_entries(root: &Path, path: &Path) -> Vec<VersionEntry
             match file::read_bounded(&vpath, file::MAX_NOTE_BYTES) {
                 Ok(bytes) => match String::from_utf8(bytes) {
                     Ok(text) => {
-                        let words = text.split_whitespace().count();
+                        let mut blocks = Vec::new();
+                        pilcrow_core::scan_blocks(&text, &mut blocks);
+                        let words = pilcrow_core::stats::count_words(&text, &blocks);
                         let summary = format!("{words} words · {} bytes", text.len());
                         VersionEntry {
                             label,

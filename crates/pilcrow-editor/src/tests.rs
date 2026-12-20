@@ -4575,3 +4575,148 @@ fn inactive_find_bar_step_close_and_reading_handle_document_composition(cx: &mut
         assert!(editor.text().ends_with("xyz"));
     });
 }
+
+#[test]
+fn reading_highlights_skip_non_external_links() {
+    let tokens = pilcrow_ui::theme::light();
+    let text = "ext anchor js rel mail";
+    let links = vec![
+        pilcrow_core::display::DisplayLink {
+            range: 0..3,
+            url: "https://example.com".to_owned(),
+        },
+        pilcrow_core::display::DisplayLink {
+            range: 4..10,
+            url: "#section".to_owned(),
+        },
+        pilcrow_core::display::DisplayLink {
+            range: 11..13,
+            url: "javascript:alert(1)".to_owned(),
+        },
+        pilcrow_core::display::DisplayLink {
+            range: 14..17,
+            url: "other.md".to_owned(),
+        },
+        pilcrow_core::display::DisplayLink {
+            range: 18..22,
+            url: "mailto:a@b.com".to_owned(),
+        },
+    ];
+    let parsed = crate::reading::build_reading_highlights(text, &[], &links, &tokens);
+    assert_eq!(parsed.highlights.len(), 2);
+    assert_eq!(parsed.highlights[0].0, 0..3);
+    assert_eq!(parsed.highlights[0].1.color, Some(tokens.accent));
+    assert!(parsed.highlights[0].1.underline.is_some());
+    assert_eq!(parsed.highlights[1].0, 18..22);
+    assert_eq!(parsed.highlights[1].1.color, Some(tokens.accent));
+    assert_eq!(parsed.click_ranges, vec![0..3, 18..22]);
+}
+
+#[gpui::test]
+fn reading_cache_reuses_blocks_until_revision_changes(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "# Title\n\nBody");
+    let first = editor.read_with(&cx, |editor, _| editor.cached_display_blocks());
+    let second = editor.read_with(&cx, |editor, _| editor.cached_display_blocks());
+    assert!(Rc::ptr_eq(&first, &second));
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_range(0..0, "x", EditGroup::Typing, window, cx);
+        });
+    });
+    let after_edit = editor.read_with(&cx, |editor, _| editor.cached_display_blocks());
+    assert!(!Rc::ptr_eq(&first, &after_edit));
+
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_document("# Reloaded", cx);
+        });
+    });
+    let after_reload = editor.read_with(&cx, |editor, _| editor.cached_display_blocks());
+    assert!(!Rc::ptr_eq(&after_edit, &after_reload));
+    assert_eq!(after_reload[0].text, "Reloaded");
+}
+
+#[gpui::test]
+fn replace_all_records_only_matched_span_in_history(cx: &mut TestAppContext) {
+    let prefix = "PREFIX ".repeat(20);
+    let suffix = " SUFFIX".repeat(20);
+    let doc = format!("{prefix}cat mid cat{suffix}");
+    let (mut cx, editor) = editor_window(cx, &doc);
+    cx.dispatch_action(Find);
+    cx.simulate_input("cat");
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            if let Some(find) = editor.find.as_mut() {
+                find.replacement = "dog".to_owned();
+                find.replacement_cursor = 3;
+                find.field = FindField::Replacement;
+            }
+            editor.replace_current_match(true, window, cx);
+        });
+    });
+    let expected_span_len = "cat mid cat".len() + "dog mid dog".len();
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.history.undo_steps(), 1);
+        assert_eq!(
+            editor.history.bytes(),
+            expected_span_len,
+            "replace-all should not store untouched prefix/suffix in undo history"
+        );
+    });
+    cx.dispatch_action(Undo);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        doc
+    );
+    cx.dispatch_action(Redo);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        format!("{prefix}dog mid dog{suffix}")
+    );
+}
+
+#[gpui::test]
+fn move_page_jumps_directly_and_updates_paint_hash_on_anchor(cx: &mut TestAppContext) {
+    let text = (0..60)
+        .map(|i| format!("line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut cx, editor) = editor_window(cx, &text);
+    redraw(&mut cx);
+
+    let hash_no_anchor = editor.read_with(&cx, |editor, _| editor.paint_hash());
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.move_page(1, true, window, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        let line = editor.buffer.line_of(editor.caret());
+        assert!(
+            line >= 5,
+            "expected page down to jump multiple lines, got {line}"
+        );
+        assert_eq!(editor.anchor, Some(0));
+        assert_ne!(editor.paint_hash(), hash_no_anchor);
+    });
+    let jumped_caret = editor.read_with(&cx, |editor, _| editor.caret());
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, _cx| {
+            editor.anchor = Some(jumped_caret);
+            let h1 = editor.paint_hash();
+            editor.anchor = Some(0);
+            let h2 = editor.paint_hash();
+            assert_ne!(h1, h2, "paint_hash must include anchor");
+        });
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.move_page(-1, false, window, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.caret(), 0);
+        assert_eq!(editor.anchor, None);
+    });
+}

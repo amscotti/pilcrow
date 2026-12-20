@@ -304,8 +304,9 @@ impl EditorView {
     fn reading_page(&self, window: &Window) -> impl IntoElement {
         let window_width = window.viewport_size().width / px(1.0);
         let width = responsive_page_for(window_width, self.measure_column(window)).column;
+        let blocks = self.cached_display_blocks();
         reading::page(
-            self.buffer.text(),
+            &blocks,
             width,
             &self.focus_handle,
             &self.tokens,
@@ -603,21 +604,32 @@ impl Render for EditorView {
         if let Some(find_bar) = find_bar {
             root = root.child(find_bar);
         }
+        let a11y_active = window.is_a11y_active();
+        if !a11y_active {
+            self.a11y_cache.borrow_mut().take();
+        }
         if self.reading {
             root.child(self.reading_page(window))
         } else {
-            let a11y_text = if window.is_a11y_active() {
-                self.buffer.text().to_owned()
+            let a11y_snapshot = if a11y_active {
+                let mut cache = self.a11y_cache.borrow_mut();
+                Some(a11y::A11yCache::refresh(
+                    &mut cache,
+                    self.buffer.revision(),
+                    self.buffer.text(),
+                    self.caret,
+                    self.anchor,
+                ))
             } else {
-                String::new()
+                None
             };
-            let a11y_caret = self.caret;
-            let a11y_anchor = self.anchor;
+            let a11y_value = a11y_snapshot
+                .as_ref()
+                .map_or_else(|| SharedString::from(""), |s| s.value.clone());
             let editor_for_text = cx.entity();
             let editor_for_selection = editor_for_text.clone();
             let editor_for_replace = editor_for_text.clone();
             let editor_for_value = editor_for_text.clone();
-            let text_for_children = a11y_text.clone();
             root.child(
                 div()
                     .id("page-column")
@@ -625,15 +637,12 @@ impl Render for EditorView {
                     .cursor(CursorStyle::IBeam)
                     .role(Role::MultilineTextInput)
                     .aria_label("Note")
-                    .aria_value(SharedString::from(a11y_text))
+                    .aria_value(a11y_value)
                     .track_focus(&self.focus_handle)
                     .a11y_synthetic_children(move |builder| {
-                        a11y::publish_text_run(
-                            builder,
-                            &text_for_children,
-                            a11y_caret,
-                            a11y_anchor,
-                        );
+                        if let Some(snapshot) = a11y_snapshot.as_ref() {
+                            a11y::publish_text_run(builder, snapshot);
+                        }
                     })
                     .on_a11y_action(
                         accesskit::Action::SetTextSelection,
@@ -1033,7 +1042,10 @@ impl Element for ProseElement {
                     && placed.start == 0;
                 let is_last = (block_index + 1 == editor.blocks.len()
                     || editor.blocks[block_index + 1].kind != BlockKind::Code)
-                    && block.start + placed.end as usize >= block.end.saturating_sub(1);
+                    && layout
+                        .lines()
+                        .get(index + 1)
+                        .is_none_or(|next| next.block as usize != block_index);
                 let top = if is_first {
                     line_top - px(4.0)
                 } else {

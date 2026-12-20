@@ -47,8 +47,8 @@ pub enum Group {
     Format,
     /// The committed result of one IME composition.
     ImeCommit,
-    /// A find/replace-all transaction. Each match still gets its own edit, but
-    /// the group never merges with adjacent typing.
+    /// A find/replace-all transaction, recorded as one span edit that never
+    /// merges with adjacent typing.
     ReplaceAll,
     /// Enter, Tab, drop, or any other explicit edit.
     Other,
