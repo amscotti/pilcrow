@@ -60,6 +60,7 @@ pub(crate) struct VersionEntry {
 }
 
 pub(crate) struct VersionsModalState {
+    pub(crate) generation: u64,
     pub(crate) note_title: String,
     pub(crate) has_path: bool,
     pub(crate) loading: bool,
@@ -357,6 +358,8 @@ impl NoteWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.versions_generation = self.versions_generation.wrapping_add(1);
+        let generation = self.versions_generation;
         if self.versions_modal.take().is_some() {
             self.focus_editor(window, cx);
             cx.notify();
@@ -368,6 +371,7 @@ impl NoteWindow {
         let Some(path) = self.path.clone() else {
             window.focus(&focus_handle, cx);
             self.versions_modal = Some(VersionsModalState {
+                generation,
                 note_title,
                 has_path: false,
                 loading: false,
@@ -381,6 +385,7 @@ impl NoteWindow {
         let root = app_data_root(cx);
         window.focus(&focus_handle, cx);
         self.versions_modal = Some(VersionsModalState {
+            generation,
             note_title,
             has_path: true,
             loading: true,
@@ -395,7 +400,9 @@ impl NoteWindow {
                 .spawn(async move { load_version_entries(&root, &path) })
                 .await;
             let _ = this.update(cx, |note, cx| {
-                if let Some(modal) = note.versions_modal.as_mut() {
+                if let Some(modal) = note.versions_modal.as_mut()
+                    && modal.generation == generation
+                {
                     modal.entries = entries;
                     modal.loading = false;
                     modal.selected = 0;

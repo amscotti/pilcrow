@@ -387,9 +387,6 @@ fn write_atomic_inner(
     if metadata_ok && let Some(permissions) = existing_permissions {
         let _ = fs::set_permissions(&target, permissions);
     }
-    if let Ok(file) = File::open(&target) {
-        let _ = file.sync_all();
-    }
     sync_parent(parent);
     Ok(written)
 }
@@ -456,32 +453,36 @@ fn install_temp(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             Err(WriteFailure::Conflict(stamp(target)?))
         }
-        Err(error) if unsupported_rename(&error) => {
-            // Claim the missing name exclusively, then replace our own empty
-            // file. This works on filesystems without RENAME_NOREPLACE.
-            match OpenOptions::new().write(true).create_new(true).open(target) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(WriteFailure::Conflict(stamp(target)?));
-                }
-                Err(error) => {
-                    return Err(WriteFailure::Failed(
-                        anyhow!(error).context(format!("could not create {}", target.display())),
-                    ));
-                }
-            }
-            fs::rename(temp, target).with_context(|| {
-                format!(
-                    "could not replace {} with the completed note",
-                    target.display()
-                )
-            })?;
-            Ok(())
-        }
+        Err(error) if unsupported_rename(&error) => install_temp_with_placeholder(temp, target),
         Err(error) => Err(WriteFailure::Failed(
             anyhow!(error).context(format!("could not replace {}", target.display())),
         )),
     }
+}
+
+/// Claim a missing target exclusively with an empty placeholder, then replace
+/// it. Used on filesystems without `RENAME_NOREPLACE`; removes the placeholder
+/// if the rename fails so an empty file is never left behind.
+fn install_temp_with_placeholder(temp: &Path, target: &Path) -> Result<(), WriteFailure> {
+    match OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(WriteFailure::Conflict(stamp(target)?));
+        }
+        Err(error) => {
+            return Err(WriteFailure::Failed(
+                anyhow!(error).context(format!("could not create {}", target.display())),
+            ));
+        }
+    }
+    if let Err(error) = fs::rename(temp, target) {
+        let _ = fs::remove_file(target);
+        return Err(WriteFailure::Failed(anyhow!(error).context(format!(
+            "could not replace {} with the completed note",
+            target.display()
+        ))));
+    }
+    Ok(())
 }
 
 /// Swap back after a failed read of the replaced target. If even that fails,
@@ -1323,5 +1324,32 @@ mod tests {
         file.set_len(MAX_NOTE_BYTES + 1).expect("sparse");
         drop(file);
         assert!(read_bounded(&path, MAX_NOTE_BYTES).is_err());
+    }
+
+    #[test]
+    fn placeholder_is_removed_when_rename_fails() {
+        let dir = TempDir::new();
+        let missing_temp = dir.join(".pilcrow-tmp-missing");
+        let target = dir.join("new.md");
+        let error = install_temp_with_placeholder(&missing_temp, &target)
+            .expect_err("renaming a missing temp must fail");
+        assert!(matches!(error, WriteFailure::Failed(_)));
+        assert!(
+            !target.exists(),
+            "empty placeholder must be removed when rename fails"
+        );
+    }
+
+    #[test]
+    fn placeholder_reports_conflict_when_target_already_exists() {
+        let dir = TempDir::new();
+        let temp = dir.join(".pilcrow-tmp-new");
+        let target = dir.join("existing.md");
+        fs::write(&temp, b"ours").expect("temp");
+        fs::write(&target, b"theirs").expect("target");
+        let error = install_temp_with_placeholder(&temp, &target)
+            .expect_err("existing target must conflict");
+        assert!(matches!(error, WriteFailure::Conflict(_)));
+        assert_eq!(fs::read(&target).expect("target intact"), b"theirs");
     }
 }

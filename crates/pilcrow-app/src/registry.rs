@@ -64,6 +64,19 @@ pub(crate) fn release_reservation(cx: &mut App, identity: &Path, handle: AnyWind
     });
 }
 
+pub(crate) fn open_identities(cx: &App) -> Vec<PathBuf> {
+    cx.try_global::<OpenNotes>()
+        .map(|registry| {
+            registry
+                .notes
+                .keys()
+                .chain(registry.reserved.keys())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn lookup_open(cx: &mut App, identity: &Path) -> Option<AnyWindowHandle> {
     let handle = cx.try_global::<OpenNotes>().and_then(|registry| {
         registry

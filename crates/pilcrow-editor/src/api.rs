@@ -51,10 +51,10 @@ pub enum EditorEvent {
     /// redo, an IME mark/commit, or a whole-document replace.
     /// Carries the buffer revision after the edit.
     Edited { revision: u64 },
-    /// A live IME composition was cancelled and reverted to pre-composition
-    /// bytes. Not an edit (does not hide typing chrome or clear discard
-    /// prompts), but lets the window re-arm autosave/draft timers paused
-    /// while the composition was active.
+    /// A live IME composition ended (committed via `unmark_text`, cancelled,
+    /// or closed without a follow-up edit). Not an edit (does not hide typing
+    /// chrome or clear discard prompts), but lets the window re-arm autosave
+    /// and draft timers that stayed paused while the composition was active.
     CompositionEnded,
     /// The caret or selection moved. Emitted once per distinct
     /// `(caret, anchor)` the paint path observes, coalescing a drag's

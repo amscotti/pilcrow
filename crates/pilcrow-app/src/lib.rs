@@ -92,6 +92,13 @@ struct RecentFiles(Vec<PathBuf>);
 
 impl Global for RecentFiles {}
 
+/// The blank fallback window created on launch when no note or session was
+/// restored. Closed after the first note opens successfully if still pristine.
+#[derive(Default)]
+struct StartupBlank(Option<WindowHandle<NoteWindow>>);
+
+impl Global for StartupBlank {}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ActiveEditorModes {
     focus: Option<MenuFocus>,
@@ -297,6 +304,7 @@ pub struct NoteWindow {
     pointer_awake: bool,
     palette: Option<overlays::CommandPaletteState>,
     versions_modal: Option<overlays::VersionsModalState>,
+    versions_generation: u64,
 }
 
 impl std::ops::Deref for NoteWindow {
@@ -419,6 +427,7 @@ impl NoteWindow {
             pointer_awake: false,
             palette: None,
             versions_modal: None,
+            versions_generation: 0,
         }
     }
 
@@ -550,7 +559,7 @@ impl NoteWindow {
     /// never bytes the note owns yet.
     fn commit_ime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
-            editor.commit_composition(window);
+            editor.commit_composition(window, cx);
             cx.notify();
         });
     }
@@ -670,14 +679,31 @@ impl NoteWindow {
         let write_path = path.clone();
         let write_text = text.clone();
         let backup_root = (adopting || from_conflict).then(|| app_data_root(cx));
+        let expected_identity = identity.clone();
         let guard = SaveGuard::begin();
         let write = cx.background_executor().spawn(async move {
             let _guard = guard;
+            let effective_path = if let Some(expected_identity) = expected_identity.as_deref() {
+                let live_identity = file::identity(&write_path).map_err(|error| {
+                    SaveFailure::Failed(anyhow::anyhow!(
+                        "Save As destination changed before writing: {error:#}"
+                    ))
+                })?;
+                if live_identity != expected_identity {
+                    return Err(SaveFailure::Failed(anyhow::anyhow!(
+                        "{} changed destination before writing; choose the save location again",
+                        write_path.display()
+                    )));
+                }
+                live_identity
+            } else {
+                write_path.clone()
+            };
             if let Some(root) = backup_root
-                && let Ok(previous) = file::read_bounded(&write_path, file::MAX_NOTE_BYTES)
+                && let Ok(previous) = file::read_bounded(&effective_path, file::MAX_NOTE_BYTES)
                 && !previous.is_empty()
             {
-                let _ = backups::snapshot(&root, &write_path, &previous);
+                let _ = backups::snapshot(&root, &effective_path, &previous);
             }
             #[cfg(feature = "test-driver")]
             if let Some(millis) = std::env::var("PILCROW_TEST_SLOW_SAVE_MS")
@@ -688,14 +714,14 @@ impl NoteWindow {
             }
             if skip_if_unchanged
                 && let Some(expected) = expected
-                && file::unchanged(&write_path, expected).unwrap_or(false)
+                && file::unchanged(&effective_path, expected).unwrap_or(false)
             {
                 return Ok((expected, None));
             }
-            match file::write_atomic_checked(&write_path, write_text.as_bytes(), expected) {
+            match file::write_atomic_checked(&effective_path, write_text.as_bytes(), expected) {
                 Ok(disk) => {
                     let canonical = if adopting {
-                        file::identity(&write_path).ok()
+                        file::identity(&effective_path).ok()
                     } else {
                         None
                     };
@@ -750,81 +776,96 @@ impl NoteWindow {
         let mut adopted = false;
         match result {
             Ok((disk, canonical)) => {
-                adopted = adopting;
-                let root = app_data_root(cx);
-                let backup_path = path.clone();
-                let previous = (!adopting).then(|| Arc::clone(&self.saved_text));
-                let backup_text = snapshot.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Some(previous) = previous
-                            && !previous.is_empty()
-                            && previous != backup_text
-                            && let Err(error) =
-                                backups::snapshot(&root, &backup_path, previous.as_bytes())
-                        {
-                            eprintln!("pilcrow: could not record a backup: {error:#}");
-                        }
-                        if !backup_text.is_empty()
-                            && let Err(error) =
-                                backups::snapshot(&root, &backup_path, backup_text.as_bytes())
-                        {
-                            eprintln!("pilcrow: could not record a backup: {error:#}");
-                        }
-                    })
-                    .detach();
+                let mut adopt_conflict = false;
                 if let Some(identity) = identity {
-                    let adopted_identity = canonical.unwrap_or(identity.clone());
-                    self.path = Some(path.clone());
-                    self.identity = Some(adopted_identity.clone());
-                    self.recovered = false;
-                    self.offer_discard = false;
-                    self.confirm_discard = false;
-                    self.draft_first_dirty = None;
-                    if let Some(draft_id) = self.draft_id.take() {
-                        let root = app_data_root(cx);
-                        cx.background_executor()
-                            .spawn(async move {
-                                drafts::remove_from(&root, &draft_id);
-                            })
-                            .detach();
-                    }
-                    self.title_cache.set(None);
+                    let adopted_identity = canonical.unwrap_or_else(|| identity.clone());
                     if let Some(handle) = handle {
                         if adopted_identity != identity {
                             release_reservation(cx, &identity, handle);
                         }
                         let owner = lookup_open(cx, &adopted_identity);
                         if owner.is_some_and(|owner| owner != handle) {
+                            release_reservation(cx, &identity, handle);
+                            self.close_after_save = false;
+                            self.close_revision = None;
+                            if was_closing {
+                                self.offer_discard = true;
+                                self.confirm_discard = false;
+                            }
                             self.error = Some(format!(
                                 "{} is already open in another window",
                                 path.display()
                             ));
+                            adopt_conflict = true;
                         } else {
-                            register_open(cx, adopted_identity, handle);
+                            register_open(cx, adopted_identity.clone(), handle);
                         }
                     }
+                    if !adopt_conflict {
+                        adopted = true;
+                        self.path = Some(path.clone());
+                        self.identity = Some(adopted_identity);
+                        self.recovered = false;
+                        self.offer_discard = false;
+                        self.confirm_discard = false;
+                        self.draft_first_dirty = None;
+                        if let Some(draft_id) = self.draft_id.take() {
+                            let root = app_data_root(cx);
+                            let guard = SaveGuard::begin();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _guard = guard;
+                                    drafts::remove_from(&root, &draft_id);
+                                })
+                                .detach();
+                        }
+                        self.title_cache.set(None);
+                    }
                 }
-                if self.path.as_deref() == Some(path.as_path()) {
-                    self.disk = Some(disk);
-                    // A request queued while this write was in flight carries
-                    // the pre-write stamp. Rebind it to the bytes that just
-                    // landed so its own checked write cannot false-conflict.
-                    self.save.pending_expected(&path, disk);
-                    self.set_saved(snapshot);
-                    self.dirty_cache.set(None);
-                    self.error = None;
-                    self.conflict = false;
-                    self.conflict_disk = None;
-                    self.conflict_revision = None;
-                    self.offer_discard = false;
-                    self.confirm_discard = false;
-                    self.autosave_failed_revision = None;
-                    self.autosave_first_dirty = None;
-                }
-                if adopted {
-                    remember_recent(cx, &path);
-                    cx.defer(persist_session_on_close);
+                if !adopt_conflict {
+                    let root = app_data_root(cx);
+                    let backup_path = path.clone();
+                    let previous = (!adopting).then(|| Arc::clone(&self.saved_text));
+                    let backup_text = snapshot.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Some(previous) = previous
+                                && !previous.is_empty()
+                                && previous != backup_text
+                                && let Err(error) =
+                                    backups::snapshot(&root, &backup_path, previous.as_bytes())
+                            {
+                                eprintln!("pilcrow: could not record a backup: {error:#}");
+                            }
+                            if !backup_text.is_empty()
+                                && let Err(error) =
+                                    backups::snapshot(&root, &backup_path, backup_text.as_bytes())
+                            {
+                                eprintln!("pilcrow: could not record a backup: {error:#}");
+                            }
+                        })
+                        .detach();
+                    if self.path.as_deref() == Some(path.as_path()) {
+                        self.disk = Some(disk);
+                        // A request queued while this write was in flight carries
+                        // the pre-write stamp. Rebind it to the bytes that just
+                        // landed so its own checked write cannot false-conflict.
+                        self.save.pending_expected(&path, disk);
+                        self.set_saved(snapshot);
+                        self.dirty_cache.set(None);
+                        self.error = None;
+                        self.conflict = false;
+                        self.conflict_disk = None;
+                        self.conflict_revision = None;
+                        self.offer_discard = false;
+                        self.confirm_discard = false;
+                        self.autosave_failed_revision = None;
+                        self.autosave_first_dirty = None;
+                    }
+                    if adopted {
+                        remember_recent(cx, &path);
+                        cx.defer(persist_session_on_close);
+                    }
                 }
             }
             Err(SaveFailure::Conflict(observed)) if !adopting => {
@@ -1176,17 +1217,26 @@ impl NoteWindow {
             cx.notify();
             return;
         }
-        if let Some(draft_id) = self.draft_id.take() {
-            drafts::remove_from(&app_data_root(cx), &draft_id);
-        }
-        if let Some(path) = self.path.clone()
-            && self.is_dirty(cx)
-        {
-            let _ = backups::snapshot(
-                &app_data_root(cx),
-                &path,
-                self.editor.read(cx).text().as_bytes(),
-            );
+        let root = app_data_root(cx);
+        let draft_id = self.draft_id.take();
+        let snapshot_for_backup = self
+            .path
+            .clone()
+            .filter(|_| self.is_dirty(cx))
+            .map(|path| (path, self.editor.read(cx).text().to_owned()));
+        if draft_id.is_some() || snapshot_for_backup.is_some() {
+            let guard = SaveGuard::begin();
+            cx.background_executor()
+                .spawn(async move {
+                    let _guard = guard;
+                    if let Some(draft_id) = draft_id {
+                        drafts::remove_from(&root, &draft_id);
+                    }
+                    if let Some((path, text)) = snapshot_for_backup {
+                        let _ = backups::snapshot(&root, &path, text.as_bytes());
+                    }
+                })
+                .detach();
         }
         let current: Arc<str> = Arc::from(self.editor.read(cx).text());
         self.set_saved(current);
@@ -1270,10 +1320,24 @@ impl NoteWindow {
         .detach();
     }
 
-    fn overwrite_conflict(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn overwrite_conflict(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_ime(window, cx);
         let Some(path) = self.path.clone() else {
             return;
         };
+        if !self.conflict {
+            return;
+        }
+        let revision = self.editor.read(cx).revision();
+        if self.conflict_revision != Some(revision) {
+            self.conflict = false;
+            self.conflict_disk = None;
+            self.conflict_revision = None;
+            self.queue_save(cx, SaveRequest::new(path, self.disk));
+            self.pump_saves(cx);
+            cx.notify();
+            return;
+        }
         let expected = self.conflict_disk;
         self.queue_save(cx, SaveRequest::new(path, expected).conflict());
         self.pump_saves(cx);
@@ -1437,17 +1501,23 @@ impl NoteWindow {
                 .is_some_and(|extension| {
                     extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
                 });
-            let identity = file::identity(&path).ok();
+            if !is_html {
+                this.update(cx, |note, cx| {
+                    note.error = Some(
+                        "Export writes an .html file; choose a path ending in .html.".to_owned(),
+                    );
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            let identity_path = path.clone();
+            let identity = cx
+                .background_executor()
+                .spawn(async move { file::identity(&identity_path).ok() })
+                .await;
             let allowed = this
                 .update(cx, |note, cx| {
-                    if !is_html {
-                        note.error = Some(
-                            "Export writes an .html file; choose a path ending in .html."
-                                .to_owned(),
-                        );
-                        cx.notify();
-                        return false;
-                    }
                     let already_open = identity
                         .as_ref()
                         .is_some_and(|identity| lookup_open(cx, identity).is_some());
@@ -1509,7 +1579,14 @@ impl NoteWindow {
         if !self.has_pending_save() && !self.is_dirty(cx) {
             if self.path.is_none() {
                 if let Some(draft_id) = self.draft_id.take() {
-                    drafts::remove_from(&app_data_root(cx), &draft_id);
+                    let root = app_data_root(cx);
+                    let guard = SaveGuard::begin();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _guard = guard;
+                            drafts::remove_from(&root, &draft_id);
+                        })
+                        .detach();
                 }
                 return true;
             }
@@ -2263,6 +2340,39 @@ fn focus_note(cx: &mut App, handle: AnyWindowHandle) -> bool {
         .is_ok()
 }
 
+/// Conservative non-client frame insets `(side, top, bottom)` in logical
+/// pixels so client-coordinate bounds keep the OS title bar and borders inside
+/// the display work area. `gpui_windows` splits vertical non-client chrome
+/// evenly across top and bottom (~20 px each for standard SSD chrome), so we
+/// reserve 24 px symmetrically for DPI/theme headroom. macOS uses a transparent
+/// title bar and Linux WMs clamp outer frames.
+fn non_client_chrome_inset() -> (f32, f32, f32) {
+    #[cfg(target_os = "windows")]
+    {
+        (8.0, 24.0, 24.0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+fn usable_display_rect(display: &dyn gpui::PlatformDisplay) -> session::DisplayRect {
+    let (side_inset, top_inset, bottom_inset) = non_client_chrome_inset();
+    let visible = display.visible_bounds();
+    session::usable_client_rect(
+        session::DisplayRect {
+            x: visible.origin.x / px(1.0),
+            y: visible.origin.y / px(1.0),
+            width: visible.size.width / px(1.0),
+            height: visible.size.height / px(1.0),
+        },
+        side_inset,
+        top_inset,
+        bottom_inset,
+    )
+}
+
 /// Window options restoring a saved frame when it still fits a connected
 /// display, centered at the default size otherwise.
 fn window_options_for(
@@ -2270,20 +2380,12 @@ fn window_options_for(
     title: &str,
     frame: Option<(session::SavedFrame, bool)>,
 ) -> WindowOptions {
+    let displays: Vec<session::DisplayRect> = cx
+        .displays()
+        .iter()
+        .map(|display| usable_display_rect(display.as_ref()))
+        .collect();
     let restored = frame.and_then(|(frame, maximized)| {
-        let displays: Vec<session::DisplayRect> = cx
-            .displays()
-            .iter()
-            .map(|display| {
-                let visible = display.visible_bounds();
-                session::DisplayRect {
-                    x: visible.origin.x / px(1.0),
-                    y: visible.origin.y / px(1.0),
-                    width: visible.size.width / px(1.0),
-                    height: visible.size.height / px(1.0),
-                }
-            })
-            .collect();
         session::clamp_frame(frame, &displays).map(|frame| {
             let bounds = Bounds {
                 origin: point(px(frame.x), px(frame.y)),
@@ -2297,7 +2399,19 @@ fn window_options_for(
         })
     });
     let bounds = restored.unwrap_or_else(|| {
-        WindowBounds::Windowed(Bounds::centered(None, size(px(1000.0), px(720.0)), cx))
+        let usable = cx
+            .primary_display()
+            .map(|display| usable_display_rect(display.as_ref()))
+            .or_else(|| displays.first().copied());
+        if let Some(display) = usable {
+            let frame = session::centered_frame(display, 1000.0, 720.0);
+            WindowBounds::Windowed(Bounds {
+                origin: point(px(frame.x), px(frame.y)),
+                size: size(px(frame.width), px(frame.height)),
+            })
+        } else {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1000.0), px(720.0)), cx))
+        }
     });
     #[cfg(target_os = "macos")]
     let titlebar = TitlebarOptions {
@@ -2581,36 +2695,45 @@ fn restore_session(cx: &mut App) -> usize {
     opened
 }
 
-/// Open a path from Open Recent without blocking the UI thread on disk.
+/// Open a path from Open Recent, drop, or open-URL without blocking the UI
+/// thread on disk. Closes a pristine startup `Untitled` window only after the
+/// note opens (or an already-open note is focused).
 fn open_note_path(cx: &mut App, path: PathBuf) {
-    if let Ok(identity) = file::identity(&path)
-        && let Some(existing) = lookup_open(cx, &identity)
-        && focus_note(cx, existing)
-    {
-        return;
-    }
+    let already_open = registry::open_identities(cx);
     cx.spawn(async move |cx| {
         let read_path = path.clone();
-        let (identity, existed, read) = cx
+        let outcome = cx
             .background_executor()
             .spawn(async move {
                 let identity = file::identity(&read_path).ok();
+                if let Some(id) = identity.as_ref()
+                    && already_open.contains(id)
+                {
+                    return (identity, None);
+                }
                 let existed = match fs::metadata(&read_path) {
                     Ok(_) => true,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                     Err(_) => true,
                 };
                 let read = file::read(&read_path);
-                (identity, existed, read)
+                (identity, Some((existed, read)))
             })
             .await;
-        cx.update(move |cx| {
+        let (identity, read_outcome) = outcome;
+        let retry_open = cx.update(move |cx| {
             if let Some(identity) = identity.as_ref()
                 && let Some(existing) = lookup_open(cx, identity)
                 && focus_note(cx, existing)
             {
-                return;
+                close_startup_untitled_if_pristine(cx);
+                return None;
             }
+            let Some((existed, read)) = read_outcome else {
+                // Window closed between the identity snapshot and UI update;
+                // read the file now.
+                return Some(path);
+            };
             match read {
                 Ok((text, disk)) => {
                     open_note_window(
@@ -2624,6 +2747,7 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
                         false,
                         None,
                     );
+                    close_startup_untitled_if_pristine(cx);
                 }
                 Err(error) => {
                     open_note_window(
@@ -2639,7 +2763,11 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
                     );
                 }
             }
+            None
         });
+        if let Some(path) = retry_open {
+            cx.update(|cx| open_note_path(cx, path));
+        }
     })
     .detach();
 }
@@ -2998,6 +3126,7 @@ fn open_note_dialog(cx: &mut App) {
                 && let Some(existing) = lookup_open(cx, identity)
                 && focus_note(cx, existing)
             {
+                close_startup_untitled_if_pristine(cx);
                 return;
             }
 
@@ -3014,6 +3143,7 @@ fn open_note_dialog(cx: &mut App) {
                         false,
                         None,
                     );
+                    close_startup_untitled_if_pristine(cx);
                 }
                 Err(error) => {
                     open_note_window(
@@ -3201,13 +3331,15 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &QuitApp, cx| cx.quit());
 }
 
-fn close_startup_untitled_if_pristine(
-    cx: &mut App,
-    startup_blank: &mut Option<WindowHandle<NoteWindow>>,
-) {
-    let Some(blank) = startup_blank.take() else {
+fn set_startup_blank(cx: &mut App, handle: Option<WindowHandle<NoteWindow>>) {
+    cx.set_global(StartupBlank(handle));
+}
+
+fn close_startup_untitled_if_pristine(cx: &mut App) {
+    let Some(blank) = cx.try_global::<StartupBlank>().and_then(|state| state.0) else {
         return;
     };
+    cx.set_global(StartupBlank(None));
     let is_pristine = blank
         .read_with(cx, |note, cx| {
             note.path.is_none()
@@ -3221,7 +3353,14 @@ fn close_startup_untitled_if_pristine(
     if is_pristine {
         let _ = blank.update(cx, |note, window, cx| {
             if let Some(draft_id) = note.draft_id.take() {
-                drafts::remove_from(&app_data_root(cx), &draft_id);
+                let root = app_data_root(cx);
+                let guard = SaveGuard::begin();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _guard = guard;
+                        drafts::remove_from(&root, &draft_id);
+                    })
+                    .detach();
             }
             window.remove_window();
         });
@@ -3259,7 +3398,7 @@ pub fn run() {
                 }
             }
         }
-        let mut startup_blank = if has_launch || (!opened_from_url && restore_session(cx) == 0) {
+        let startup_blank = if has_launch || (!opened_from_url && restore_session(cx) == 0) {
             let is_blank_fallback =
                 !has_launch && note.path.is_none() && note.text.is_empty() && note.error.is_none();
             let handle = open_note_window(
@@ -3277,25 +3416,21 @@ pub fn run() {
         } else {
             None
         };
+        set_startup_blank(cx, startup_blank);
         cx.spawn(async move |cx| {
             while let Ok(urls) = url_receiver.recv().await {
                 cx.update(|cx| {
-                    let mut opened_any = false;
                     for url in urls {
                         if let Some(path) = open_url_path(&url) {
                             open_note_path(cx, path);
-                            opened_any = true;
                         }
-                    }
-                    if opened_any {
-                        close_startup_untitled_if_pristine(cx, &mut startup_blank);
                     }
                 });
             }
         })
         .detach();
         if recover_drafts(cx) > 0 {
-            close_startup_untitled_if_pristine(cx, &mut startup_blank);
+            close_startup_untitled_if_pristine(cx);
         }
         cx.activate(true);
     });

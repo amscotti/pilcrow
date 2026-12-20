@@ -74,10 +74,11 @@ pub fn load(root: &Path) -> Session {
     session.windows.retain(|window| window.path.is_file());
     let mut seen_windows = Vec::new();
     session.windows.retain(|window| {
-        if seen_windows.contains(&window.path) {
+        let key = canonical_key(&window.path);
+        if seen_windows.contains(&key) {
             false
         } else {
-            seen_windows.push(window.path.clone());
+            seen_windows.push(key);
             true
         }
     });
@@ -110,6 +111,41 @@ fn overlap(frame: SavedFrame, display: DisplayRect) -> f32 {
     let width = (frame.x + frame.width).min(display.x + display.width) - frame.x.max(display.x);
     let height = (frame.y + frame.height).min(display.y + display.height) - frame.y.max(display.y);
     width.max(0.0) * height.max(0.0)
+}
+
+/// Shrink a display's work area by the OS non-client window frame (title bar
+/// and resize borders) so client-coordinate bounds keep the whole window on
+/// screen. Returns `display` unchanged if it is smaller than the frame insets.
+pub fn usable_client_rect(
+    display: DisplayRect,
+    side_inset: f32,
+    top_inset: f32,
+    bottom_inset: f32,
+) -> DisplayRect {
+    let width = display.width - 2.0 * side_inset;
+    let height = display.height - top_inset - bottom_inset;
+    if width <= 0.0 || height <= 0.0 {
+        return display;
+    }
+    DisplayRect {
+        x: display.x + side_inset,
+        y: display.y + top_inset,
+        width,
+        height,
+    }
+}
+
+/// Center a default window size inside `display`, clamping the size down if
+/// `display` is smaller.
+pub fn centered_frame(display: DisplayRect, width: f32, height: f32) -> SavedFrame {
+    let width = width.min(display.width);
+    let height = height.min(display.height);
+    SavedFrame {
+        x: display.x + (display.width - width) / 2.0,
+        y: display.y + (display.height - height) / 2.0,
+        width,
+        height,
+    }
 }
 
 /// Adjust a saved frame for the displays connected now. `None` when the
@@ -157,13 +193,18 @@ pub fn remember(recent: &mut Vec<PathBuf>, path: &Path) {
     recent.truncate(MAX_RECENT);
 }
 
+fn canonical_key(path: &Path) -> PathBuf {
+    crate::file::identity(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn dedupe(recent: &mut Vec<PathBuf>) {
     let mut seen = Vec::new();
     recent.retain(|path| {
-        if seen.contains(path) {
+        let key = canonical_key(path);
+        if seen.contains(&key) {
             false
         } else {
-            seen.push(path.clone());
+            seen.push(key);
             true
         }
     });
@@ -386,5 +427,103 @@ mod tests {
         remember(&mut recent, Path::new("new"));
         assert_eq!(recent[0], PathBuf::from("new"));
         assert_eq!(recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn load_dedupes_windows_and_recent_by_canonical_identity() {
+        let dir = TempDir::new();
+        let sub = dir.0.join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        let real = dir.0.join("note.md");
+        std::fs::write(&real, "words").expect("fixture");
+        let dotdot = sub.join("..").join("note.md");
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut windows = vec![
+            SavedWindow {
+                path: real.clone(),
+                caret: 2,
+                ..SavedWindow::default()
+            },
+            SavedWindow {
+                path: dotdot.clone(),
+                caret: 5,
+                ..SavedWindow::default()
+            },
+        ];
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut recent = vec![real.clone(), dotdot.clone()];
+
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("alias.md");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            windows.push(SavedWindow {
+                path: link.clone(),
+                caret: 7,
+                ..SavedWindow::default()
+            });
+            recent.push(link);
+        }
+
+        save(&dir.0, &Session { windows, recent }).expect("save");
+        let loaded = load(&dir.0);
+        assert_eq!(loaded.windows.len(), 1);
+        assert_eq!(loaded.windows[0].caret, 2);
+        assert_eq!(loaded.recent.len(), 1);
+    }
+
+    #[test]
+    fn usable_client_rect_insets_for_non_client_chrome_and_fits_1024x768() {
+        let work_area = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1024.0,
+            height: 728.0,
+        };
+        // gpui_windows splits vertical non-client chrome evenly (~20px top,
+        // ~20px bottom); reserve 24px on each edge for DPI/theme headroom.
+        let usable = usable_client_rect(work_area, 8.0, 24.0, 24.0);
+        assert_eq!(
+            usable,
+            DisplayRect {
+                x: 8.0,
+                y: 24.0,
+                width: 1008.0,
+                height: 680.0,
+            }
+        );
+        let cascaded = SavedFrame {
+            x: 24.0,
+            y: 24.0,
+            width: 1000.0,
+            height: 720.0,
+        };
+        let clamped = clamp_frame(cascaded, &[usable]).expect("fits work area");
+        assert!(clamped.y - 20.0 >= work_area.y);
+        assert!(clamped.y + clamped.height + 20.0 <= work_area.height);
+        assert!(clamped.x - 8.0 >= work_area.x);
+        assert!(clamped.x + clamped.width + 8.0 <= work_area.width);
+
+        let default = centered_frame(usable, 1000.0, 720.0);
+        assert_eq!(
+            default,
+            SavedFrame {
+                x: 12.0,
+                y: 24.0,
+                width: 1000.0,
+                height: 680.0,
+            }
+        );
+        assert!(default.y - 20.0 >= work_area.y);
+        assert!(default.y + default.height + 20.0 <= work_area.height);
+
+        let tiny = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            width: 12.0,
+            height: 20.0,
+        };
+        assert_eq!(usable_client_rect(tiny, 8.0, 24.0, 24.0), tiny);
     }
 }

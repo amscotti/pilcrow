@@ -78,7 +78,7 @@ impl EntityInputHandler for EditorView {
             return;
         }
         let range = self.byte_range_from_utf16(range_utf16);
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.anchor = (range.start < range.end).then_some(range.start);
         self.caret = range.end;
@@ -134,6 +134,7 @@ impl EntityInputHandler for EditorView {
         self.history.break_group();
         if had_composition {
             window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(EditorEvent::CompositionEnded);
         }
         if changed {
             window.notify_text_selection_changed(&self.focus_handle);
@@ -186,6 +187,7 @@ impl EntityInputHandler for EditorView {
             .is_some_and(|range| range.committed)
         {
             let changed = self.finish_composition();
+            cx.emit(EditorEvent::CompositionEnded);
             if changed {
                 window.notify_text_selection_changed(&self.focus_handle);
             }
@@ -345,6 +347,7 @@ impl EntityInputHandler for EditorView {
             .is_some_and(|range| range.committed)
         {
             self.finish_composition();
+            cx.emit(EditorEvent::CompositionEnded);
         }
 
         if new_text.is_empty() {
