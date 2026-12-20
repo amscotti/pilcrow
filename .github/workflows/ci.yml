@@ -170,12 +170,24 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-gpui-${{ hashFiles('Cargo.lock') }}
-      - name: Check all targets
-        run: cargo check --workspace --all-targets --locked
-      - name: Check test-driver feature
-        run: cargo check -p pilcrow-app --all-targets --features test-driver --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Test-driver tests
+        run: cargo test -p pilcrow-app --features test-driver --locked
+      - name: Test-driver clippy
+        run: cargo clippy -p pilcrow-app --all-targets --features test-driver --locked -- -D warnings
       - name: Build binary and verify static CRT
         shell: pwsh
         run: |
           cargo build -p pilcrow-app --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & scripts/check-windows-crt.ps1 -BinaryPath target/debug/pilcrow.exe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python harness test dependency
+        run: python -m pip install pytest
+      - name: Run client-protocol and harness tests
+        run: python -m pytest tests/e2e/test_client_protocol.py -q -ra

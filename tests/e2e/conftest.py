@@ -279,6 +279,7 @@ def _write_environment(state: _Launch, binary: Path) -> None:
         "PILCROW_THEME: light",
         f"DISPLAY: {os.environ.get('DISPLAY', '')}",
         f"WAYLAND_DISPLAY: {os.environ.get('WAYLAND_DISPLAY', '')}",
+        f"XAUTHORITY: {_logged_xauthority()}",
         f"XDG_SESSION_TYPE: {os.environ.get('XDG_SESSION_TYPE', '')}",
         f"CI: {os.environ.get('CI', '')}",
         f"PILCROW_E2E_KEEP: {os.environ.get('PILCROW_E2E_KEEP', '')}",
@@ -292,11 +293,40 @@ def _write_environment(state: _Launch, binary: Path) -> None:
     )
 
 
+def _fallback_xauthority(env: dict[str, str]) -> str | None:
+    original_home = env.get("HOME", "").strip()
+    if not original_home:
+        return None
+    xauthority = os.path.abspath(os.path.join(original_home, ".Xauthority"))
+    try:
+        if Path(xauthority).is_file():
+            return xauthority
+    except OSError:
+        return None
+    return None
+
+
+def _logged_xauthority() -> str:
+    current = os.environ.get("XAUTHORITY", "").strip()
+    if current:
+        return current
+    if sys.platform.startswith("linux"):
+        return _fallback_xauthority(dict(os.environ)) or ""
+    return ""
+
+
 def _child_env(state: _Launch, token: str) -> dict[str, str]:
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("PILCROW_"):
             del env[key]
+
+    if sys.platform.startswith("linux") and not env.get("XAUTHORITY", "").strip():
+        xauthority = _fallback_xauthority(env)
+        if xauthority is not None:
+            env["XAUTHORITY"] = xauthority
+        else:
+            env.pop("XAUTHORITY", None)
 
     for name in (
         "XDG_CONFIG_HOME",
