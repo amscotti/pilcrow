@@ -19,6 +19,37 @@ pub(crate) fn find_bar_top_inset(is_macos: bool) -> f32 {
     }
 }
 
+/// Replace `\n` and `\r` with spaces so single-line `shape_line` never panics
+/// while keeping 1:1 byte offsets with `raw`.
+pub(crate) fn find_display_text(raw: &str) -> String {
+    if raw.contains(['\n', '\r']) {
+        raw.replace(['\n', '\r'], " ")
+    } else {
+        raw.to_owned()
+    }
+}
+
+pub(crate) fn compute_find_scroll_x(
+    shaped: &ShapedLine,
+    field_width: Pixels,
+    prev_scroll_x: Pixels,
+    cursor: usize,
+    is_active: bool,
+) -> Pixels {
+    let max_scroll = (shaped.width - field_width + CARET_WIDTH).max(px(0.0));
+    let mut scroll_x = prev_scroll_x.clamp(px(0.0), max_scroll);
+    if is_active {
+        let caret_x = shaped.x_for_index(cursor);
+        if caret_x - scroll_x > (field_width - CARET_WIDTH).max(px(0.0)) {
+            scroll_x = (caret_x - field_width + CARET_WIDTH).max(px(0.0));
+        } else if caret_x - scroll_x < px(0.0) {
+            scroll_x = caret_x.max(px(0.0));
+        }
+        scroll_x = scroll_x.clamp(px(0.0), max_scroll);
+    }
+    scroll_x
+}
+
 struct FindFieldElement {
     editor: Entity<EditorView>,
     field: FindField,
@@ -76,10 +107,11 @@ impl Element for FindFieldElement {
     ) -> Self::PrepaintState {
         let editor = self.editor.read(cx);
         let tokens = editor.tokens;
+        let editor_focused = editor.focus_handle.is_focused(window);
         let (raw_text, is_active, cursor, selection_range, marked) =
             if let Some(find) = editor.find.as_ref() {
                 let text = find.field_value(self.field).to_owned();
-                let active = find.editing && find.field == self.field;
+                let active = editor_focused && find.editing && find.field == self.field;
                 let cursor = find.field_cursor(self.field);
                 let selection = active.then(|| find.field_selection(self.field)).flatten();
                 let marked = active
@@ -99,7 +131,7 @@ impl Element for FindFieldElement {
         let display_text = if is_empty {
             SharedString::from(self.placeholder)
         } else {
-            SharedString::from(raw_text)
+            SharedString::from(find_display_text(&raw_text))
         };
         let text_color = if is_empty {
             tokens.dim
@@ -172,19 +204,11 @@ impl Element for FindFieldElement {
             .text_system()
             .shape_line(display_text, px(12.0), &runs, None);
         let prev_scroll_x = editor.find_geometry.borrow()[self.field.index()].scroll_x;
-        let max_scroll = (shaped.width - bounds.size.width + CARET_WIDTH).max(px(0.0));
-        let mut scroll_x = prev_scroll_x.clamp(px(0.0), max_scroll);
-        if is_active && !is_empty {
-            let caret_x = shaped.x_for_index(cursor);
-            if caret_x - scroll_x > (bounds.size.width - CARET_WIDTH).max(px(0.0)) {
-                scroll_x = (caret_x - bounds.size.width + CARET_WIDTH).max(px(0.0));
-            } else if caret_x - scroll_x < px(0.0) {
-                scroll_x = caret_x.max(px(0.0));
-            }
-            scroll_x = scroll_x.clamp(px(0.0), max_scroll);
-        } else if is_empty {
-            scroll_x = px(0.0);
-        }
+        let scroll_x = if is_empty {
+            px(0.0)
+        } else {
+            compute_find_scroll_x(&shaped, bounds.size.width, prev_scroll_x, cursor, is_active)
+        };
 
         let selection = selection_range.as_ref().map(|range| {
             let x0 = shaped.x_for_index(range.start) - scroll_x;
@@ -216,7 +240,8 @@ impl Element for FindFieldElement {
 
         editor.find_geometry.borrow_mut()[self.field.index()] = FindFieldGeometry {
             bounds: Some(bounds),
-            shaped: Some(shaped.clone()),
+            shaped: (!is_empty).then(|| shaped.clone()),
+            text: (!is_empty).then_some(raw_text),
             scroll_x,
         };
 
@@ -238,6 +263,7 @@ impl Element for FindFieldElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let is_focused = self.editor.read(cx).focus_handle.is_focused(window);
         let mask_bounds = Bounds::new(
             point(bounds.left(), bounds.top()),
             size(bounds.size.width + CARET_WIDTH, bounds.size.height),
@@ -258,8 +284,16 @@ impl Element for FindFieldElement {
                     window,
                     cx,
                 );
-                if let Some(quad) = prepaint.caret.take() {
+                let painted_caret = is_focused && prepaint.caret.is_some();
+                if painted_caret && let Some(quad) = prepaint.caret.take() {
                     window.paint_quad(quad);
+                }
+                #[cfg(test)]
+                {
+                    let editor = self.editor.read(cx);
+                    let mut flags = editor.last_find_caret_painted.get();
+                    flags[self.field.index()] = painted_caret;
+                    editor.last_find_caret_painted.set(flags);
                 }
             },
         );
@@ -305,8 +339,10 @@ impl Render for EditorView {
                     find.matches.len()
                 )
             };
-            let query_active = find.field == FindField::Query && find.editing;
-            let replace_active = find.field == FindField::Replacement && find.editing;
+            let editor_focused = self.focus_handle.is_focused(window);
+            let query_active = editor_focused && find.field == FindField::Query && find.editing;
+            let replace_active =
+                editor_focused && find.field == FindField::Replacement && find.editing;
             let has_matches = !find.matches.is_empty();
             let editor_for_query = cx.entity();
             let editor_for_replace = editor_for_query.clone();
@@ -1042,7 +1078,7 @@ impl Element for ProseElement {
             });
         }
 
-        let caret = if selection.is_some() {
+        let caret = if selection.is_some() || editor.find_editing() {
             None
         } else {
             editor
@@ -1194,11 +1230,16 @@ impl Element for ProseElement {
                     }
                 }
 
-                if focus_handle.is_focused(window)
-                    && let Some(caret) = prepaint.caret.take()
-                {
+                let painted_page_caret =
+                    focus_handle.is_focused(window) && prepaint.caret.is_some();
+                if painted_page_caret && let Some(caret) = prepaint.caret.take() {
                     window.paint_quad(caret);
                 }
+                #[cfg(test)]
+                self.editor
+                    .read(cx)
+                    .last_page_caret_painted
+                    .set(painted_page_caret);
             },
         );
 

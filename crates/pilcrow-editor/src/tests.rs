@@ -3724,7 +3724,7 @@ fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) 
     let query_bounds = cx.debug_bounds("find-query").expect("find-query bounds");
     let text_center = point(query_bounds.left() + px(24.0), query_bounds.center().y);
 
-    // Double-click selects a word.
+    // Double-click selects a word and 1px jitter before mouse-up must not collapse it.
     cx.simulate_event(gpui::MouseDownEvent {
         button: MouseButton::Left,
         position: text_center,
@@ -3732,9 +3732,14 @@ fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) 
         click_count: 2,
         first_mouse: false,
     });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: point(text_center.x + px(1.0), text_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::default(),
+    });
     cx.simulate_event(gpui::MouseUpEvent {
         button: MouseButton::Left,
-        position: text_center,
+        position: point(text_center.x + px(1.0), text_center.y),
         modifiers: gpui::Modifiers::default(),
         click_count: 2,
     });
@@ -3746,9 +3751,12 @@ fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) 
             .selected_text()
             .to_owned()
     });
-    assert!(!word.is_empty(), "double-click should select a word");
+    assert!(
+        word.len() >= 2,
+        "double-click should keep full word selected across 1px jitter, got {word:?}"
+    );
 
-    // Triple-click selects the entire field.
+    // Triple-click selects the entire field and 1px jitter before mouse-up must not collapse it.
     cx.simulate_event(gpui::MouseDownEvent {
         button: MouseButton::Left,
         position: text_center,
@@ -3756,9 +3764,14 @@ fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) 
         click_count: 3,
         first_mouse: false,
     });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: point(text_center.x + px(1.0), text_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::default(),
+    });
     cx.simulate_event(gpui::MouseUpEvent {
         button: MouseButton::Left,
-        position: text_center,
+        position: point(text_center.x + px(1.0), text_center.y),
         modifiers: gpui::Modifiers::default(),
         click_count: 3,
     });
@@ -3828,11 +3841,21 @@ fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn find_field_ime_composition_commit_cancel_and_bounds(cx: &mut TestAppContext) {
-    let (mut cx, editor) = editor_window(cx, "nihon 日本語 end");
+    let (mut cx, editor) = editor_window(cx, "にほん one にほん 日本語 end");
     cx.dispatch_action(Find);
     redraw(&mut cx);
 
-    // Start marked composition in query field.
+    // Placeholder paint must never cache placeholder glyphs as real field text.
+    editor.read_with(&cx, |editor, _| {
+        let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+        assert!(geom.bounds.is_some());
+        assert!(geom.text.is_none());
+        assert!(geom.shaped.is_none());
+    });
+
+    // Start marked composition in the empty query field and query bounds
+    // synchronously BEFORE repaint (matching AppKit setMarkedText: ->
+    // firstRectForCharacterRange:).
     cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.replace_and_mark_text_in_range(None, "にほん", Some(0..3), window, cx);
@@ -3843,20 +3866,51 @@ fn find_field_ime_composition_commit_cancel_and_bounds(cx: &mut TestAppContext) 
                 .expect("find selection");
             assert_eq!(sel.range, 0..3);
             let dummy = Bounds::default();
-            let caret_bounds = editor.bounds_for_range(1..1, dummy, window, cx);
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            let b2 = editor
+                .bounds_for_range(2..2, dummy, window, cx)
+                .expect("b2");
+            let b3 = editor
+                .bounds_for_range(3..3, dummy, window, cx)
+                .expect("b3");
             assert!(
-                caret_bounds.is_some(),
-                "find bounds_for_range should resolve"
+                b0.left() < b1.left() && b1.left() < b2.left() && b2.left() < b3.left(),
+                "CJK caret X must advance monotonically: {b0:?}, {b1:?}, {b2:?}, {b3:?}"
             );
             let sel_bounds = editor.selection_bounds_for_range(0..3, dummy, window, cx);
+            assert_eq!(sel_bounds.len(), 1);
             assert!(
-                !sel_bounds.is_empty(),
-                "find selection_bounds_for_range should resolve"
+                sel_bounds[0].size.width > px(20.0),
+                "3 CJK glyphs must span > 20px, got {:?}",
+                sel_bounds[0]
             );
-            let pt = caret_bounds.unwrap().origin;
-            assert!(editor.character_index_for_point(pt, window, cx).is_some());
+            assert_eq!(
+                editor.character_index_for_point(b1.center(), window, cx),
+                Some(1)
+            );
         });
     });
+
+    // Up/Down must not step matches while find.marked is active.
+    let active_before = editor.read_with(&cx, |editor, _| editor.active_find_match());
+    assert!(active_before.is_some());
+    cx.dispatch_action(Down);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before,
+        "Down must be ignored while find.marked is active"
+    );
+    cx.dispatch_action(Up);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before,
+        "Up must be ignored while find.marked is active"
+    );
 
     // Empty mark cancels composition and restores original query.
     cx.update(|window, cx| {
@@ -3873,9 +3927,26 @@ fn find_field_ime_composition_commit_cancel_and_bounds(cx: &mut TestAppContext) 
             editor.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
             editor.replace_text_in_range(None, "日本語", window, cx);
             assert_eq!(editor.find_query(), "日本語");
-            assert_eq!(editor.find_matches(), std::slice::from_ref(&(6..15)));
+            assert_eq!(editor.find_matches(), std::slice::from_ref(&(24..33)));
             editor.unmark_text(window, cx);
             assert_eq!(editor.marked_text_range(window, cx), None);
+        });
+    });
+
+    // Combining grapheme sequence snaps UTF-16 ranges to grapheme boundaries.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(Some(0..3), "e\u{0301}x", window, cx);
+            assert_eq!(editor.find_query(), "e\u{0301}x");
+            editor.set_selected_text_range(0..1, window, cx);
+            let sel = editor
+                .selected_text_range(false, window, cx)
+                .expect("snapped selection");
+            assert_eq!(
+                sel.range,
+                0..2,
+                "range inside combining mark must snap to the full grapheme"
+            );
         });
     });
 }
@@ -3959,13 +4030,37 @@ fn replace_and_all_buttons_are_distinct_and_clear_traffic_lights(cx: &mut TestAp
         );
     }
 
-    // Reopening with no matches keeps both buttons visible and separated.
+    // Reopening with no matches keeps both buttons visible, separated, and functional no-ops.
     cx.dispatch_action(SelectAll);
     cx.simulate_input("missing");
     redraw(&mut cx);
-    assert!(editor.read_with(&cx, |editor, _| editor.find_matches().is_empty()));
-    assert!(cx.debug_bounds("find-replace-one").is_some());
-    assert!(cx.debug_bounds("find-replace-all").is_some());
+    let before = editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_matches().is_empty());
+        (
+            editor.text().to_owned(),
+            editor.buffer.revision(),
+            editor.history.undo_steps(),
+        )
+    });
+    let replace_one = cx
+        .debug_bounds("find-replace-one")
+        .expect("find-replace-one bounds");
+    let replace_all = cx
+        .debug_bounds("find-replace-all")
+        .expect("find-replace-all bounds");
+    cx.simulate_click(replace_one.center(), gpui::Modifiers::default());
+    cx.simulate_click(replace_all.center(), gpui::Modifiers::default());
+    let after = editor.read_with(&cx, |editor, _| {
+        (
+            editor.text().to_owned(),
+            editor.buffer.revision(),
+            editor.history.undo_steps(),
+        )
+    });
+    assert_eq!(
+        after, before,
+        "clicking disabled Replace/All with no matches must be a no-op"
+    );
 }
 
 #[gpui::test]
@@ -4010,5 +4105,146 @@ fn find_bar_and_reading_view_stay_mutually_exclusive(cx: &mut TestAppContext) {
             editor.last_find.as_ref().map(|(q, _, _)| q.as_str()),
             Some("beta")
         );
+    });
+}
+
+#[gpui::test]
+fn multiline_replacement_text_does_not_panic_on_paint(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta");
+    cx.dispatch_action(Find);
+    cx.simulate_input("beta");
+    cx.simulate_keystrokes("tab");
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("foo\nbar\rbaz".to_owned()));
+    });
+    cx.dispatch_action(Paste);
+    assert_eq!(
+        paint::find_display_text("foo\nbar\rbaz"),
+        "foo bar baz",
+        "single-line display text must replace CR/LF with spaces"
+    );
+    redraw(&mut cx);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .replacement
+            .clone()),
+        "foo\nbar\rbaz"
+    );
+}
+
+#[gpui::test]
+fn find_caret_and_page_caret_follow_editing_and_focus(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.last_page_caret_painted.get());
+    });
+
+    // Opening Find with empty query (no document selection) suppresses the page caret
+    // and paints only the active query-field caret.
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [true, false]);
+    });
+
+    // Blurring the editor focus handle suppresses both carets even while find.editing is true.
+    cx.update(|window, cx| {
+        let other = cx.focus_handle();
+        other.focus(window, cx);
+    });
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [false, false]);
+    });
+
+    // Clicking the page re-focuses the editor, blurs find editing, and restores the page caret.
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.is_finding());
+        assert!(!editor.find_editing());
+        assert!(editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [false, false]);
+    });
+}
+
+#[gpui::test]
+fn open_find_commits_live_document_composition(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello ");
+    cx.dispatch_action(End);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(Find);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.is_finding());
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "hello nihon");
+    });
+}
+
+#[gpui::test]
+fn scrolled_find_field_clips_ime_bounds_and_maps_clicks(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha");
+    let long_query = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(4);
+    cx.dispatch_action(Find);
+    cx.simulate_input(&long_query);
+    redraw(&mut cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let (bounds, scroll_x) = {
+                let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+                (geom.bounds.expect("query bounds"), geom.scroll_x)
+            };
+            assert!(
+                scroll_x > px(0.0),
+                "expected long query to scroll horizontally, got scroll_x={scroll_x:?}"
+            );
+            let dummy = Bounds::default();
+            let start_rect = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("start rect");
+            let end_rect = editor
+                .bounds_for_range(long_query.len()..long_query.len(), dummy, window, cx)
+                .expect("end rect");
+            assert!(
+                start_rect.left() >= bounds.left() && start_rect.right() <= bounds.right(),
+                "scrolled-out start rect {start_rect:?} must be clamped inside {bounds:?}"
+            );
+            assert!(
+                end_rect.left() >= bounds.left() && end_rect.right() <= bounds.right(),
+                "end rect {end_rect:?} must be clamped inside {bounds:?}"
+            );
+            assert!(
+                editor
+                    .selection_bounds_for_range(0..3, dummy, window, cx)
+                    .is_empty(),
+                "off-screen left selection range must clip to empty"
+            );
+            let near_end = point(bounds.right() - px(4.0), bounds.center().y);
+            let idx = editor
+                .character_index_for_point(near_end, window, cx)
+                .expect("hit near end");
+            assert!(
+                idx > long_query.len() / 2,
+                "hit near right edge of scrolled field returned {idx}, expected near {}",
+                long_query.len()
+            );
+        });
     });
 }

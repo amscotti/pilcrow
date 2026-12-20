@@ -8,8 +8,14 @@ use super::*;
 
 fn find_byte_range_from_utf16(value: &str, range: Range<usize>) -> Range<usize> {
     let len = value.encode_utf16().count();
-    let mut start = EditorView::offset_from_utf16(value, range.start.min(len));
-    let mut end = EditorView::offset_from_utf16(value, range.end.min(len));
+    let start_byte = EditorView::offset_from_utf16(value, range.start.min(len));
+    let end_byte = EditorView::offset_from_utf16(value, range.end.min(len));
+    let mut start = grapheme_at_or_before(value, start_byte);
+    let mut end = if range.start == range.end {
+        start
+    } else {
+        grapheme_at_or_after(value, end_byte)
+    };
     if start > end {
         std::mem::swap(&mut start, &mut end);
     }
@@ -595,22 +601,32 @@ impl EntityInputHandler for EditorView {
         &mut self,
         range_utf16: Range<usize>,
         _bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
-            let geom = &self.find_geometry.borrow()[find.field.index()];
-            let (bounds, shaped) = (geom.bounds?, geom.shaped.as_ref()?);
-            let value = find.value();
-            let offset =
-                Self::offset_from_utf16(value, range_utf16.start.min(value.encode_utf16().count()));
-            let x = if value.is_empty() {
-                px(0.0)
-            } else {
-                shaped.x_for_index(offset) - geom.scroll_x
-            };
+        if let Some((field, value)) = self
+            .find
+            .as_ref()
+            .filter(|find| find.editing)
+            .map(|find| (find.field, find.value().to_owned()))
+        {
+            if value.is_empty() {
+                let bounds = self.find_geometry.borrow()[field.index()].bounds?;
+                return Some(Bounds::new(
+                    bounds.origin,
+                    size(CARET_WIDTH, bounds.size.height),
+                ));
+            }
+            let (bounds, shaped, scroll_x) = self.fresh_find_geometry(field, &value, window)?;
+            let offset = Self::offset_from_utf16(
+                &value,
+                range_utf16.start.min(value.encode_utf16().count()),
+            );
+            let max_x = (bounds.right() - CARET_WIDTH).max(bounds.left());
+            let x =
+                (bounds.left() + shaped.x_for_index(offset) - scroll_x).clamp(bounds.left(), max_x);
             return Some(Bounds::new(
-                point(bounds.left() + x, bounds.top()),
+                point(x, bounds.top()),
                 size(CARET_WIDTH, bounds.size.height),
             ));
         }
@@ -654,20 +670,26 @@ impl EntityInputHandler for EditorView {
     fn character_index_for_point(
         &mut self,
         point: gpui::Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
-            let field = find.field;
-            let value = find.value();
-            let geom = &self.find_geometry.borrow()[field.index()];
-            let (bounds, shaped) = (geom.bounds?, geom.shaped.as_ref()?);
+        if let Some((field, value)) = self
+            .find
+            .as_ref()
+            .filter(|find| find.editing)
+            .map(|find| (find.field, find.value().to_owned()))
+        {
+            let bounds = self.find_geometry.borrow()[field.index()].bounds?;
             if !bounds.contains(&point) {
                 return None;
             }
-            let local_x = (point.x - bounds.left() + geom.scroll_x).max(px(0.0));
-            let offset = closest_grapheme_index(shaped, value, local_x);
-            return Some(Self::offset_to_utf16(value, offset));
+            if value.is_empty() {
+                return Some(0);
+            }
+            let (bounds, shaped, scroll_x) = self.fresh_find_geometry(field, &value, window)?;
+            let local_x = (point.x - bounds.left() + scroll_x).max(px(0.0));
+            let offset = closest_grapheme_index(&shaped, &value, local_x);
+            return Some(Self::offset_to_utf16(&value, offset));
         }
         let offset = self.hit_test_offset(point)?;
         Some(Self::offset_to_utf16(self.buffer.text(), offset))
@@ -677,23 +699,35 @@ impl EntityInputHandler for EditorView {
         &mut self,
         range_utf16: Range<usize>,
         _bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
-            let geom = &self.find_geometry.borrow()[find.field.index()];
-            let (Some(bounds), Some(shaped)) = (geom.bounds, geom.shaped.as_ref()) else {
+        if let Some((field, value)) = self
+            .find
+            .as_ref()
+            .filter(|find| find.editing)
+            .map(|find| (find.field, find.value().to_owned()))
+        {
+            if value.is_empty() {
                 return Vec::new();
-            };
-            let value = find.value();
-            let range = find_byte_range_from_utf16(value, range_utf16);
+            }
+            let range = find_byte_range_from_utf16(&value, range_utf16);
             if range.start >= range.end {
                 return Vec::new();
             }
-            let x0 = shaped.x_for_index(range.start) - geom.scroll_x;
-            let x1 = shaped.x_for_index(range.end) - geom.scroll_x;
+            let Some((bounds, shaped, scroll_x)) = self.fresh_find_geometry(field, &value, window)
+            else {
+                return Vec::new();
+            };
+            let raw_x0 = bounds.left() + shaped.x_for_index(range.start) - scroll_x;
+            let raw_x1 = bounds.left() + shaped.x_for_index(range.end) - scroll_x;
+            let x0 = raw_x0.max(bounds.left());
+            let x1 = raw_x1.min(bounds.right());
+            if x1 <= x0 {
+                return Vec::new();
+            }
             return vec![Bounds::new(
-                point(bounds.left() + x0, bounds.top()),
+                point(x0, bounds.top()),
                 size((x1 - x0).max(px(1.0)), bounds.size.height),
             )];
         }
