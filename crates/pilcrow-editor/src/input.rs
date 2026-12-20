@@ -6,6 +6,16 @@
 
 use super::*;
 
+fn find_byte_range_from_utf16(value: &str, range: Range<usize>) -> Range<usize> {
+    let len = value.encode_utf16().count();
+    let mut start = EditorView::offset_from_utf16(value, range.start.min(len));
+    let mut end = EditorView::offset_from_utf16(value, range.end.min(len));
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    start..end
+}
+
 impl EntityInputHandler for EditorView {
     fn text_for_range(
         &mut self,
@@ -19,15 +29,11 @@ impl EntityInputHandler for EditorView {
         }
         if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
             let value = find.value();
-            let len = value.encode_utf16().count();
-            let mut start = Self::offset_from_utf16(value, range_utf16.start.min(len));
-            let mut end = Self::offset_from_utf16(value, range_utf16.end.min(len));
-            if start > end {
-                std::mem::swap(&mut start, &mut end);
-            }
-            actual_range
-                .replace(Self::offset_to_utf16(value, start)..Self::offset_to_utf16(value, end));
-            return Some(value[start..end].to_owned());
+            let range = find_byte_range_from_utf16(value, range_utf16);
+            actual_range.replace(
+                Self::offset_to_utf16(value, range.start)..Self::offset_to_utf16(value, range.end),
+            );
+            return Some(value[range].to_owned());
         }
         let range = self.byte_range_from_utf16(range_utf16);
         actual_range.replace(
@@ -44,10 +50,12 @@ impl EntityInputHandler for EditorView {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
-            let cursor = Self::offset_to_utf16(find.value(), find.cursor());
+            let value = find.value();
+            let range = find.selection_range();
             return Some(UTF16Selection {
-                range: cursor..cursor,
-                reversed: false,
+                range: Self::offset_to_utf16(value, range.start)
+                    ..Self::offset_to_utf16(value, range.end),
+                reversed: find.is_reversed(),
             });
         }
         let start = self.selection_start();
@@ -69,10 +77,9 @@ impl EntityInputHandler for EditorView {
             return;
         }
         if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
-            let value = find.value();
-            let len = value.encode_utf16().count();
-            let cursor = Self::offset_from_utf16(value, range_utf16.end.min(len));
-            *find.cursor_mut() = cursor;
+            let range = find_byte_range_from_utf16(find.value(), range_utf16);
+            find.finish_composition();
+            find.set_selection((range.start < range.end).then_some(range.start), range.end);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
             return;
@@ -114,8 +121,18 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.find.as_ref().is_some_and(|find| find.editing) {
-            return None;
+        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            let comp_matches = find
+                .composition
+                .as_ref()
+                .is_none_or(|comp| comp.field == find.field);
+            if !comp_matches {
+                return None;
+            }
+            return find.marked.as_ref().map(|range| {
+                let value = find.value();
+                Self::offset_to_utf16(value, range.start)..Self::offset_to_utf16(value, range.end)
+            });
         }
         self.marked.as_ref().map(|range| {
             Self::offset_to_utf16(self.buffer.text(), range.start)
@@ -124,7 +141,11 @@ impl EntityInputHandler for EditorView {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.as_ref().is_some_and(|find| find.editing) {
+        if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
+            if find.finish_composition() {
+                window.notify_text_input_changed(&self.focus_handle);
+                window.notify_text_selection_changed(&self.focus_handle);
+            }
             cx.notify();
             return;
         }
@@ -168,13 +189,84 @@ impl EntityInputHandler for EditorView {
             return;
         }
         if self.find.as_ref().is_some_and(|find| find.editing) {
-            if text.is_empty() {
-                if range_utf16.is_some() {
-                    self.backspace_find(window, cx);
+            let Some(find) = self.find.as_mut() else {
+                return;
+            };
+            let normalized = FindState::normalize_for_field(find.field, text);
+            if find
+                .composition
+                .as_ref()
+                .is_some_and(|comp| comp.committed || comp.field != find.field)
+            {
+                find.finish_composition();
+            }
+            let query_changed = if find
+                .composition
+                .as_ref()
+                .is_some_and(|comp| comp.field == find.field)
+            {
+                if normalized.is_empty() {
+                    let deletion = range_utf16
+                        .map(|range| find_byte_range_from_utf16(find.value(), range))
+                        .or_else(|| find.marked.clone());
+                    if let Some(range) = deletion {
+                        let removed = find.replace_range(range, "");
+                        if let Some(comp) = find.composition.as_mut() {
+                            comp.current_len =
+                                comp.current_len.saturating_sub(removed.end - removed.start);
+                            comp.committed = false;
+                        }
+                        find.marked = None;
+                        find.replaced_document = false;
+                        find.field == FindField::Query
+                    } else {
+                        find.cancel_composition()
+                    }
+                } else {
+                    let range = range_utf16
+                        .map(|range| find_byte_range_from_utf16(find.value(), range))
+                        .or_else(|| find.marked.clone())
+                        .unwrap_or_else(|| {
+                            find.composition.as_ref().map_or(0..0, |comp| {
+                                comp.start..comp.start.saturating_add(comp.current_len)
+                            })
+                        });
+                    let replaced = find.replace_range(range, &normalized);
+                    if let Some(comp) = find.composition.as_mut() {
+                        comp.current_len = comp
+                            .current_len
+                            .saturating_add(normalized.len())
+                            .saturating_sub(replaced.end - replaced.start);
+                        comp.committed = true;
+                    }
+                    find.marked = None;
+                    find.replaced_document = false;
+                    find.field == FindField::Query
+                }
+            } else if normalized.is_empty() {
+                if let Some(range) = range_utf16 {
+                    let range = find_byte_range_from_utf16(find.value(), range);
+                    find.replace_range(range, "");
+                    find.replaced_document = false;
+                    find.field == FindField::Query
+                } else {
+                    return;
                 }
             } else {
-                self.insert_find_text(text, window, cx);
+                let range = range_utf16
+                    .map(|range| find_byte_range_from_utf16(find.value(), range))
+                    .unwrap_or_else(|| find.selection_range());
+                find.replace_range(range, &normalized);
+                find.replaced_document = false;
+                find.field == FindField::Query
+            };
+            if query_changed {
+                self.refresh_find(true, Some(window), cx);
+            } else {
+                cx.notify();
             }
+            window.notify_text_input_changed(&self.focus_handle);
+            window.notify_text_selection_changed(&self.focus_handle);
             return;
         }
         let text = text.replace("\r\n", "\n");
@@ -331,11 +423,88 @@ impl EntityInputHandler for EditorView {
             return;
         }
         if self.find.as_ref().is_some_and(|find| find.editing) {
-            if new_text.is_empty() {
-                self.backspace_find(window, cx);
-            } else {
-                self.insert_find_text(new_text, window, cx);
+            let Some(find) = self.find.as_mut() else {
+                return;
+            };
+            let normalized = FindState::normalize_for_field(find.field, new_text);
+            if find
+                .composition
+                .as_ref()
+                .is_some_and(|comp| comp.committed || comp.field != find.field)
+            {
+                find.finish_composition();
             }
+            if normalized.is_empty() {
+                let query_changed = if find.composition.is_some() {
+                    find.cancel_composition()
+                } else {
+                    find.marked = None;
+                    false
+                };
+                if query_changed {
+                    self.refresh_find(true, Some(window), cx);
+                } else {
+                    cx.notify();
+                }
+                window.notify_text_input_changed(&self.focus_handle);
+                window.notify_text_selection_changed(&self.focus_handle);
+                return;
+            }
+            let range = _range_utf16
+                .map(|range| find_byte_range_from_utf16(find.value(), range))
+                .or_else(|| find.marked.clone())
+                .unwrap_or_else(|| find.selection_range());
+            let mut start =
+                boundary_at_or_before(find.value(), range.start.min(find.value().len()));
+            let mut end = boundary_at_or_before(find.value(), range.end.min(find.value().len()));
+            if start > end {
+                std::mem::swap(&mut start, &mut end);
+            }
+            if find.composition.is_none() {
+                let cursor_before = find.field_cursor(find.field);
+                let anchor_before = find.anchor();
+                let original = find.value()[start..end].to_owned();
+                find.composition = Some(FindComposition {
+                    field: find.field,
+                    start,
+                    original,
+                    current_len: end - start,
+                    cursor_before,
+                    anchor_before,
+                    committed: false,
+                });
+            }
+            find.replace_range(start..end, &normalized);
+            if let Some(comp) = find.composition.as_mut() {
+                comp.current_len = comp
+                    .current_len
+                    .saturating_add(normalized.len())
+                    .saturating_sub(end - start);
+                comp.committed = false;
+            }
+            find.marked = Some(start..start + normalized.len());
+            if let Some(selected) = _new_selected_range {
+                let selected_start = grapheme_at_or_before(
+                    &normalized,
+                    Self::offset_from_utf16(&normalized, selected.start),
+                );
+                let selected_end = grapheme_at_or_after(
+                    &normalized,
+                    Self::offset_from_utf16(&normalized, selected.end),
+                );
+                let abs_start = start + selected_start;
+                let abs_end = start + selected_end;
+                find.set_selection((abs_start < abs_end).then_some(abs_start), abs_end);
+            }
+            find.replaced_document = false;
+            let query_changed = find.field == FindField::Query;
+            if query_changed {
+                self.refresh_find(true, Some(window), cx);
+            } else {
+                cx.notify();
+            }
+            window.notify_text_input_changed(&self.focus_handle);
+            window.notify_text_selection_changed(&self.focus_handle);
             return;
         }
         let new_text = new_text.replace("\r\n", "\n");
@@ -429,6 +598,22 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            let geom = &self.find_geometry.borrow()[find.field.index()];
+            let (bounds, shaped) = (geom.bounds?, geom.shaped.as_ref()?);
+            let value = find.value();
+            let offset =
+                Self::offset_from_utf16(value, range_utf16.start.min(value.encode_utf16().count()));
+            let x = if value.is_empty() {
+                px(0.0)
+            } else {
+                shaped.x_for_index(offset) - geom.scroll_x
+            };
+            return Some(Bounds::new(
+                point(bounds.left() + x, bounds.top()),
+                size(CARET_WIDTH, bounds.size.height),
+            ));
+        }
         if !self.layout_is_current() {
             return None;
         }
@@ -472,6 +657,18 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            let field = find.field;
+            let value = find.value();
+            let geom = &self.find_geometry.borrow()[field.index()];
+            let (bounds, shaped) = (geom.bounds?, geom.shaped.as_ref()?);
+            if !bounds.contains(&point) {
+                return None;
+            }
+            let local_x = (point.x - bounds.left() + geom.scroll_x).max(px(0.0));
+            let offset = closest_grapheme_index(shaped, value, local_x);
+            return Some(Self::offset_to_utf16(value, offset));
+        }
         let offset = self.hit_test_offset(point)?;
         Some(Self::offset_to_utf16(self.buffer.text(), offset))
     }
@@ -483,6 +680,23 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
+        if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
+            let geom = &self.find_geometry.borrow()[find.field.index()];
+            let (Some(bounds), Some(shaped)) = (geom.bounds, geom.shaped.as_ref()) else {
+                return Vec::new();
+            };
+            let value = find.value();
+            let range = find_byte_range_from_utf16(value, range_utf16);
+            if range.start >= range.end {
+                return Vec::new();
+            }
+            let x0 = shaped.x_for_index(range.start) - geom.scroll_x;
+            let x1 = shaped.x_for_index(range.end) - geom.scroll_x;
+            return vec![Bounds::new(
+                point(bounds.left() + x0, bounds.top()),
+                size((x1 - x0).max(px(1.0)), bounds.size.height),
+            )];
+        }
         if !self.layout_is_current() {
             return Vec::new();
         }

@@ -20,7 +20,7 @@ pub use api::{
     install_fonts,
 };
 pub(crate) use find::FindField;
-use find::FindState;
+use find::{FindComposition, FindState};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -764,6 +764,13 @@ struct Composition {
     committed: bool,
 }
 
+#[derive(Clone, Default)]
+struct FindFieldGeometry {
+    bounds: Option<Bounds<Pixels>>,
+    shaped: Option<ShapedLine>,
+    scroll_x: Pixels,
+}
+
 /// The editable page.
 pub struct EditorView {
     buffer: Buffer,
@@ -844,6 +851,9 @@ pub struct EditorView {
     /// drag instead of leaving `mouse_selecting` stuck.
     blur_subscription: Option<Subscription>,
     find: Option<FindState>,
+    /// Cached per-field text shaping and bounds from the last paint so find
+    /// clicks, drags, and IME candidate windows share the exact shaped line.
+    find_geometry: RefCell<[FindFieldGeometry; 2]>,
     /// The last query, replacement and case setting. Closing the bar does not
     /// forget them; the next Find starts from the same search.
     last_find: Option<(String, String, bool)>,
@@ -911,6 +921,10 @@ impl EditorView {
             mouse_down_offset: None,
             blur_subscription: None,
             find: None,
+            find_geometry: RefCell::new([
+                FindFieldGeometry::default(),
+                FindFieldGeometry::default(),
+            ]),
             last_find: None,
             reading: false,
             reading_scroll: ScrollHandle::new(),
@@ -1167,6 +1181,28 @@ impl EditorView {
         cx.notify();
     }
 
+    fn find_hit_test_offset(
+        &self,
+        field: FindField,
+        position: gpui::Point<Pixels>,
+    ) -> Option<usize> {
+        let find = self.find.as_ref()?;
+        let value = find.field_value(field);
+        let geom = &self.find_geometry.borrow()[field.index()];
+        let (bounds, shaped) = (geom.bounds?, geom.shaped.as_ref()?);
+        let local_x = (position.x - bounds.left() + geom.scroll_x).max(px(0.0));
+        Some(closest_grapheme_index(shaped, value, local_x))
+    }
+
+    fn ensure_blur_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blur_subscription.is_none() {
+            let handle = self.focus_handle.clone();
+            self.blur_subscription = Some(cx.on_blur(&handle, window, |editor, window, _cx| {
+                editor.end_drag(window);
+            }));
+        }
+    }
+
     fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         // Find points at the source page. Leaving reading mode makes the
         // highlighted match and caret visible instead of searching an image.
@@ -1175,10 +1211,13 @@ impl EditorView {
             cx.emit(EditorEvent::ModeChanged);
         }
         if let Some(find) = self.find.as_mut() {
+            find.finish_composition();
             find.editing = true;
             find.field = FindField::Query;
             find.replaced_document = false;
+            find.select_all();
             self.refresh_find(true, Some(window), cx);
+            window.notify_text_selection_changed(&self.focus_handle);
             return;
         }
         let selected = self
@@ -1188,19 +1227,19 @@ impl EditorView {
         let remembered = self.last_find.clone().unwrap_or_default();
         let (query, replacement, case_sensitive) =
             selected.map_or(remembered, |selected| (selected, String::new(), false));
-        self.find = Some(FindState::new(
-            query,
-            replacement,
-            FindField::Query,
-            case_sensitive,
-        ));
+        let mut find = FindState::new(query, replacement, FindField::Query, case_sensitive);
+        find.select_all();
+        self.find = Some(find);
         self.refresh_find(true, Some(window), cx);
+        window.notify_text_selection_changed(&self.focus_handle);
     }
 
     fn close_find(&mut self, _: &CloseFind, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.find.take() else {
             return;
         };
+        *self.find_geometry.borrow_mut() =
+            [FindFieldGeometry::default(), FindFieldGeometry::default()];
         self.last_find = Some((find.query, find.replacement, find.case_sensitive));
         cx.notify();
     }
@@ -1239,32 +1278,64 @@ impl EditorView {
         self.find_step(false, window, cx);
     }
 
-    fn focus_find_query(
+    fn focus_find_field(
         &mut self,
-        _: &MouseDownEvent,
+        field: FindField,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(find) = self.find.as_mut() {
-            find.editing = true;
-            find.field = FindField::Query;
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+        let hit = self.find_hit_test_offset(field, event.position);
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        let changed_field = find.field != field;
+        if changed_field || !find.editing {
+            find.finish_composition();
         }
+        find.editing = true;
+        find.field = field;
+        let value_len = find.value().len();
+        let offset = hit.unwrap_or(value_len).min(value_len);
+        if event.click_count >= 3 {
+            find.finish_composition();
+            find.select_all();
+        } else if event.click_count == 2 {
+            find.finish_composition();
+            let range = word_range(find.value(), offset);
+            find.set_selection(Some(range.start), range.end);
+        } else if event.modifiers.shift {
+            find.finish_composition();
+            let anchor = find.anchor().unwrap_or_else(|| find.cursor());
+            find.set_selection(Some(anchor), offset);
+        } else {
+            find.finish_composition();
+            find.set_cursor(offset);
+        }
+        find.drag_selecting = true;
+        find.drag_anchor = Some(find.anchor().unwrap_or(offset));
+        self.ensure_blur_subscription(window, cx);
+        self.focus_handle.focus(window, cx);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn focus_find_query(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_find_field(FindField::Query, event, window, cx);
     }
 
     fn focus_find_replace(
         &mut self,
-        _: &MouseDownEvent,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(find) = self.find.as_mut() {
-            find.editing = true;
-            find.field = FindField::Replacement;
-            self.focus_handle.focus(window, cx);
-            cx.notify();
-        }
+        self.focus_find_field(FindField::Replacement, event, window, cx);
     }
 
     fn toggle_find_case(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1282,53 +1353,47 @@ impl EditorView {
         let Some(find) = self.find.as_mut() else {
             return;
         };
-        let text = match find.field {
-            FindField::Query => text.replace(['\n', '\r'], " "),
-            FindField::Replacement => text.replace("\r\n", "\n"),
-        };
+        let text = FindState::normalize_for_field(find.field, text);
         if text.is_empty() {
             return;
         }
+        find.finish_composition();
         find.replaced_document = false;
-        let cursor = find.cursor();
-        find.value_mut().insert_str(cursor, &text);
-        *find.cursor_mut() = cursor + text.len();
+        find.replace_selection(&text);
         let query_changed = find.field == FindField::Query;
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
             cx.notify();
         }
+        window.notify_text_selection_changed(&self.focus_handle);
     }
 
     fn backspace_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(find) = self.find.as_mut() else {
             return false;
         };
-        let cursor = find.cursor();
-        if cursor == 0 {
-            return true;
-        }
-        let previous = {
-            let value = find.value();
-            let mut previous = 0;
-            for (index, _) in value.grapheme_indices(true) {
-                if index >= cursor {
-                    break;
-                }
-                previous = index;
+        if let Some(range) = find.selection() {
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(range, "");
+        } else {
+            let cursor = find.field_cursor(find.field);
+            if cursor == 0 {
+                return true;
             }
-            previous
-        };
-        find.replaced_document = false;
-        find.value_mut().replace_range(previous..cursor, "");
-        *find.cursor_mut() = previous;
+            let previous = prev_grapheme(find.value(), cursor);
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(previous..cursor, "");
+        }
         let query_changed = find.field == FindField::Query;
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
             cx.notify();
         }
+        window.notify_text_selection_changed(&self.focus_handle);
         true
     }
 
@@ -1336,53 +1401,158 @@ impl EditorView {
         let Some(find) = self.find.as_mut() else {
             return false;
         };
-        let cursor = find.cursor();
-        let value = find.value();
-        if cursor >= value.len() {
-            return true;
+        if let Some(range) = find.selection() {
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(range, "");
+        } else {
+            let cursor = find.field_cursor(find.field);
+            let value = find.value();
+            if cursor >= value.len() {
+                return true;
+            }
+            let end = next_grapheme(value, cursor);
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(cursor..end, "");
         }
-        let end = value[cursor..]
-            .graphemes(true)
-            .next()
-            .map_or(value.len(), |grapheme| cursor + grapheme.len());
-        find.replaced_document = false;
-        find.value_mut().replace_range(cursor..end, "");
         let query_changed = find.field == FindField::Query;
         if query_changed {
             self.refresh_find(true, Some(window), cx);
         } else {
             cx.notify();
         }
+        window.notify_text_selection_changed(&self.focus_handle);
+        true
+    }
+
+    fn delete_find_word(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(find) = self.find.as_mut() else {
+            return false;
+        };
+        if let Some(range) = find.selection() {
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(range, "");
+        } else {
+            let cursor = find.field_cursor(find.field);
+            let value = find.value();
+            let (from, to) = if forward {
+                (cursor, next_word(value, cursor))
+            } else {
+                (prev_word(value, cursor), cursor)
+            };
+            if from == to {
+                return true;
+            }
+            find.finish_composition();
+            find.replaced_document = false;
+            find.replace_range(from..to, "");
+        }
+        let query_changed = find.field == FindField::Query;
+        if query_changed {
+            self.refresh_find(true, Some(window), cx);
+        } else {
+            cx.notify();
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
         true
     }
 
     fn move_find_cursor(
         &mut self,
         delta: isize,
-        _window: &mut Window,
+        select: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(find) = self.find.as_mut() else {
             return false;
         };
-        let cursor = find.cursor();
-        let value = find.value();
+        if find.marked.is_some() {
+            return true;
+        }
+        if !select && let Some(range) = find.selection() {
+            let target = if delta < 0 { range.start } else { range.end };
+            find.set_cursor(target);
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return true;
+        }
+        let cursor = find.field_cursor(find.field);
         let target = if delta < 0 {
-            let mut previous = 0;
-            for (index, _) in value.grapheme_indices(true) {
-                if index >= cursor {
-                    break;
-                }
-                previous = index;
-            }
-            previous
+            prev_grapheme(find.value(), cursor)
         } else {
-            value[cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(value.len(), |grapheme| cursor + grapheme.len())
+            next_grapheme(find.value(), cursor)
         };
-        *find.cursor_mut() = target;
+        if select {
+            let anchor = find.anchor().unwrap_or(cursor);
+            find.set_selection(Some(anchor), target);
+        } else {
+            find.set_cursor(target);
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+        true
+    }
+
+    fn move_find_word(
+        &mut self,
+        delta: isize,
+        select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(find) = self.find.as_mut() else {
+            return false;
+        };
+        if find.marked.is_some() {
+            return true;
+        }
+        let cursor = find.field_cursor(find.field);
+        let target = if delta < 0 {
+            prev_word(find.value(), cursor)
+        } else {
+            next_word(find.value(), cursor)
+        };
+        if select {
+            let anchor = find.anchor().unwrap_or(cursor);
+            find.set_selection(Some(anchor), target);
+        } else {
+            find.set_cursor(target);
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+        true
+    }
+
+    fn move_find_edge(
+        &mut self,
+        forward: bool,
+        select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(find) = self.find.as_mut() else {
+            return false;
+        };
+        if find.marked.is_some() {
+            return true;
+        }
+        let cursor = find.field_cursor(find.field);
+        let target = if forward { find.value().len() } else { 0 };
+        if select {
+            let anchor = find.anchor().unwrap_or(cursor);
+            find.set_selection(Some(anchor), target);
+        } else {
+            find.set_cursor(target);
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
         true
     }
@@ -1391,6 +1561,7 @@ impl EditorView {
         let Some(find) = self.find.as_mut() else {
             return false;
         };
+        find.finish_composition();
         find.editing = true;
         find.field = match find.field {
             FindField::Query => FindField::Replacement,
@@ -1400,6 +1571,7 @@ impl EditorView {
         // the query field.
         let land = find.field == FindField::Query;
         self.refresh_find(land, Some(window), cx);
+        window.notify_text_selection_changed(&self.focus_handle);
         true
     }
 
@@ -1589,7 +1761,9 @@ impl EditorView {
             }
         }
         self.reading = entering;
-        if let Some(find) = self.find.take() {
+        if entering && let Some(find) = self.find.take() {
+            *self.find_geometry.borrow_mut() =
+                [FindFieldGeometry::default(), FindFieldGeometry::default()];
             self.last_find = Some((find.query, find.replacement, find.case_sensitive));
         }
         cx.emit(EditorEvent::ModeChanged);
@@ -2092,7 +2266,7 @@ impl EditorView {
             return;
         }
         if self.find.as_ref().is_some_and(|find| find.editing) {
-            self.move_find_cursor(-1, window, cx);
+            self.move_find_cursor(-1, false, window, cx);
             return;
         }
         if self.ime_owns_movement() {
@@ -2120,7 +2294,7 @@ impl EditorView {
             return;
         }
         if self.find.as_ref().is_some_and(|find| find.editing) {
-            self.move_find_cursor(1, window, cx);
+            self.move_find_cursor(1, false, window, cx);
             return;
         }
         if self.ime_owns_movement() {
@@ -2144,7 +2318,14 @@ impl EditorView {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading || self.find_editing() || self.ime_owns_movement() {
+        if self.reading {
+            return;
+        }
+        if self.find_editing() {
+            self.move_find_cursor(-1, true, window, cx);
+            return;
+        }
+        if self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window, cx);
@@ -2160,7 +2341,14 @@ impl EditorView {
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading || self.find_editing() || self.ime_owns_movement() {
+        if self.reading {
+            return;
+        }
+        if self.find_editing() {
+            self.move_find_cursor(1, true, window, cx);
+            return;
+        }
+        if self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window, cx);
@@ -2583,9 +2771,8 @@ impl EditorView {
             self.reading_edge(false, cx);
             return;
         }
-        if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
-            *find.cursor_mut() = 0;
-            cx.notify();
+        if self.find_editing() {
+            self.move_find_edge(false, false, window, cx);
             return;
         }
         self.commit_composition(window, cx);
@@ -2604,13 +2791,8 @@ impl EditorView {
             self.reading_edge(true, cx);
             return;
         }
-        if self.find.as_ref().is_some_and(|find| find.editing) {
-            let Some(find) = self.find.as_mut() else {
-                return;
-            };
-            let len = find.value().len();
-            *find.cursor_mut() = len;
-            cx.notify();
+        if self.find_editing() {
+            self.move_find_edge(true, false, window, cx);
             return;
         }
         self.commit_composition(window, cx);
@@ -2625,7 +2807,14 @@ impl EditorView {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading || self.find_editing() {
+        if self.reading {
+            return;
+        }
+        if let Some(find) = self.find.as_mut().filter(|find| find.editing) {
+            find.finish_composition();
+            find.select_all();
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
             return;
         }
         self.commit_composition(window, cx);
@@ -2900,7 +3089,11 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reading || self.find_editing() {
+        if self.reading {
+            return;
+        }
+        if self.find_editing() {
+            self.move_find_word(delta, select, window, cx);
             return;
         }
         self.commit_composition(window, cx);
@@ -2926,11 +3119,7 @@ impl EditorView {
             return;
         }
         if self.find_editing() {
-            if forward {
-                self.delete_find_forward(window, cx);
-            } else {
-                self.backspace_find(window, cx);
-            }
+            self.delete_find_word(forward, window, cx);
             return;
         }
         self.commit_composition(window, cx);
@@ -2951,13 +3140,18 @@ impl EditorView {
     fn delete_to_line(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_editing() {
             if let Some(find) = self.find.as_mut() {
+                find.finish_composition();
                 find.replaced_document = false;
-                let cursor = find.cursor().min(find.value().len());
-                if forward {
-                    find.value_mut().truncate(cursor);
+                if let Some(range) = find.selection() {
+                    find.replace_range(range, "");
                 } else {
-                    find.value_mut().replace_range(..cursor, "");
-                    *find.cursor_mut() = 0;
+                    let cursor = find.field_cursor(find.field);
+                    if forward {
+                        let len = find.value().len();
+                        find.replace_range(cursor..len, "");
+                    } else {
+                        find.replace_range(0..cursor, "");
+                    }
                 }
                 let query_changed = find.field == FindField::Query;
                 if query_changed {
@@ -2965,6 +3159,7 @@ impl EditorView {
                 } else {
                     cx.notify();
                 }
+                window.notify_text_selection_changed(&self.focus_handle);
             }
             return;
         }
@@ -3008,7 +3203,11 @@ impl EditorView {
     }
 
     fn select_line_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading || self.find_editing() {
+        if self.reading {
+            return;
+        }
+        if self.find_editing() {
+            self.move_find_edge(forward, true, window, cx);
             return;
         }
         self.commit_composition(window, cx);
@@ -3137,7 +3336,10 @@ impl EditorView {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(find) = self.find.as_ref().filter(|find| find.editing) {
-            cx.write_to_clipboard(ClipboardItem::new_string(find.value().to_owned()));
+            let text = find.selected_text();
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            }
             return;
         }
         let text = self.buffer.text()[self.selection_start()..self.selection_end()].to_owned();
@@ -3154,16 +3356,21 @@ impl EditorView {
             let Some(find) = self.find.as_mut() else {
                 return;
             };
+            let Some(range) = find.selection() else {
+                return;
+            };
+            let text = find.value()[range.clone()].to_owned();
+            find.finish_composition();
             find.replaced_document = false;
-            cx.write_to_clipboard(ClipboardItem::new_string(find.value().to_owned()));
-            find.value_mut().clear();
-            *find.cursor_mut() = 0;
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            find.replace_range(range, "");
             let query_changed = find.field == FindField::Query;
             if query_changed {
                 self.refresh_find(true, Some(window), cx);
             } else {
                 cx.notify();
             }
+            window.notify_text_selection_changed(&self.focus_handle);
             return;
         }
         self.commit_composition(window, cx);
@@ -3603,8 +3810,21 @@ impl EditorView {
         let on_page = self.last_bounds.is_some_and(|bounds| {
             event.position.y >= bounds.top() + HEAD_PX && event.position.y <= bounds.bottom()
         });
-        if on_page && let Some(find) = self.find.take() {
-            self.last_find = Some((find.query, find.replacement, find.case_sensitive));
+        let in_page_area = self
+            .last_bounds
+            .is_some_and(|bounds| bounds.contains(&event.position));
+        if in_page_area
+            && let Some(find) = self.find.as_mut()
+            && find.editing
+        {
+            // Clicking the page blurs the find bar without closing it so
+            // match highlights stay visible until Esc or ×.
+            find.editing = false;
+            find.drag_selecting = false;
+            find.drag_anchor = None;
+            find.finish_composition();
+            window.notify_text_input_changed(&self.focus_handle);
+            window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         }
         if self.layout_is_current()
@@ -3676,12 +3896,7 @@ impl EditorView {
         }
         self.mouse_selecting = true;
         self.mouse_down_offset = Some(self.anchor.unwrap_or(offset).min(self.buffer.len()));
-        if self.blur_subscription.is_none() {
-            let handle = self.focus_handle.clone();
-            self.blur_subscription = Some(cx.on_blur(&handle, window, |editor, window, _cx| {
-                editor.end_drag(window);
-            }));
-        }
+        self.ensure_blur_subscription(window, cx);
         self.desired_x = None;
         self.reveal_caret();
         self.focus_handle.focus(window, cx);
@@ -3695,25 +3910,60 @@ impl EditorView {
     /// the last two, `mouse_selecting` stays on and the next plain hover
     /// would keep extending the selection.
     fn end_drag(&mut self, window: &mut Window) {
-        if !self.mouse_selecting {
-            return;
+        let mut ended = false;
+        if self.mouse_selecting {
+            self.mouse_selecting = false;
+            self.mouse_down_offset = None;
+            ended = true;
         }
-        self.mouse_selecting = false;
-        self.mouse_down_offset = None;
-        window.notify_text_selection_changed(&self.focus_handle);
+        if let Some(find) = self.find.as_mut()
+            && find.drag_selecting
+        {
+            find.drag_selecting = false;
+            find.drag_anchor = None;
+            ended = true;
+        }
+        if ended {
+            window.notify_text_selection_changed(&self.focus_handle);
+        }
     }
 
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self
+            .find
+            .as_ref()
+            .filter(|find| find.drag_selecting)
+            .map(|find| find.field)
+        {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.end_drag(window);
+                return;
+            }
+            let Some(offset) = self.find_hit_test_offset(field, event.position) else {
+                return;
+            };
+            let Some(find) = self.find.as_mut() else {
+                return;
+            };
+            let anchor = find.drag_anchor.unwrap_or_else(|| find.field_cursor(field));
+            if find.field_cursor(field) == offset && find.anchor() == Some(anchor) {
+                return;
+            }
+            find.set_selection(Some(anchor), offset);
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         if !self.mouse_selecting {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            self.end_drag(_window);
+            self.end_drag(window);
             return;
         }
         let Some(offset) = self.offset_for_drag(event.position) else {
@@ -3728,7 +3978,7 @@ impl EditorView {
         self.caret = offset;
         self.desired_x = None;
         self.reveal_caret();
-        _window.notify_text_selection_changed(&self.focus_handle);
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -3932,6 +4182,11 @@ impl EditorView {
         let mode_changed =
             self.reading != reading || self.focus != focus || self.typewriter != typewriter;
         self.reading = reading;
+        if reading && let Some(find) = self.find.take() {
+            *self.find_geometry.borrow_mut() =
+                [FindFieldGeometry::default(), FindFieldGeometry::default()];
+            self.last_find = Some((find.query, find.replacement, find.case_sensitive));
+        }
         self.focus = focus;
         self.typewriter = typewriter;
         self.desired_x = None;

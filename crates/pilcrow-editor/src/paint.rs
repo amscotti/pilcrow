@@ -6,6 +6,266 @@
 
 use super::*;
 
+pub(crate) const FIND_BAR_ROW_HEIGHT: f32 = 40.0;
+pub(crate) const MACOS_FIND_BAR_TOP_INSET: f32 = 36.0;
+
+/// Top inset inside the find bar so macOS traffic lights (positioned at
+/// `(14, 14)` over a transparent titlebar) never overlap the controls.
+pub(crate) fn find_bar_top_inset(is_macos: bool) -> f32 {
+    if is_macos {
+        MACOS_FIND_BAR_TOP_INSET
+    } else {
+        0.0
+    }
+}
+
+struct FindFieldElement {
+    editor: Entity<EditorView>,
+    field: FindField,
+    placeholder: &'static str,
+}
+
+impl IntoElement for FindFieldElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+struct FindFieldPrepaint {
+    shaped: ShapedLine,
+    scroll_x: Pixels,
+    selection: Option<PaintQuad>,
+    caret: Option<PaintQuad>,
+}
+
+impl Element for FindFieldElement {
+    type RequestLayoutState = ();
+    type PrepaintState = FindFieldPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = px(16.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let editor = self.editor.read(cx);
+        let tokens = editor.tokens;
+        let (raw_text, is_active, cursor, selection_range, marked) =
+            if let Some(find) = editor.find.as_ref() {
+                let text = find.field_value(self.field).to_owned();
+                let active = find.editing && find.field == self.field;
+                let cursor = find.field_cursor(self.field);
+                let selection = active.then(|| find.field_selection(self.field)).flatten();
+                let marked = active
+                    .then(|| {
+                        let comp_matches = find
+                            .composition
+                            .as_ref()
+                            .is_none_or(|comp| comp.field == self.field);
+                        comp_matches.then(|| find.marked.clone()).flatten()
+                    })
+                    .flatten();
+                (text, active, cursor, selection, marked)
+            } else {
+                (String::new(), false, 0, None, None)
+            };
+        let is_empty = raw_text.is_empty();
+        let display_text = if is_empty {
+            SharedString::from(self.placeholder)
+        } else {
+            SharedString::from(raw_text)
+        };
+        let text_color = if is_empty {
+            tokens.dim
+        } else if is_active {
+            tokens.ink
+        } else {
+            tokens.mid
+        };
+        let base_font = font(BODY_FONT);
+        let runs = if is_empty {
+            vec![TextRun {
+                len: display_text.len(),
+                font: base_font,
+                color: text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        } else if let Some(marked) = marked {
+            let len = display_text.len();
+            let s = boundary_at_or_before(&display_text, marked.start.min(len));
+            let e = boundary_at_or_before(&display_text, marked.end.min(len)).max(s);
+            let mut runs = Vec::with_capacity(3);
+            if s > 0 {
+                runs.push(TextRun {
+                    len: s,
+                    font: base_font.clone(),
+                    color: text_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if e > s {
+                runs.push(TextRun {
+                    len: e - s,
+                    font: base_font.clone(),
+                    color: text_color,
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(tokens.ink),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if e < len {
+                runs.push(TextRun {
+                    len: len - e,
+                    font: base_font,
+                    color: text_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            runs
+        } else {
+            vec![TextRun {
+                len: display_text.len(),
+                font: base_font,
+                color: text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display_text, px(12.0), &runs, None);
+        let prev_scroll_x = editor.find_geometry.borrow()[self.field.index()].scroll_x;
+        let max_scroll = (shaped.width - bounds.size.width + CARET_WIDTH).max(px(0.0));
+        let mut scroll_x = prev_scroll_x.clamp(px(0.0), max_scroll);
+        if is_active && !is_empty {
+            let caret_x = shaped.x_for_index(cursor);
+            if caret_x - scroll_x > (bounds.size.width - CARET_WIDTH).max(px(0.0)) {
+                scroll_x = (caret_x - bounds.size.width + CARET_WIDTH).max(px(0.0));
+            } else if caret_x - scroll_x < px(0.0) {
+                scroll_x = caret_x.max(px(0.0));
+            }
+            scroll_x = scroll_x.clamp(px(0.0), max_scroll);
+        } else if is_empty {
+            scroll_x = px(0.0);
+        }
+
+        let selection = selection_range.as_ref().map(|range| {
+            let x0 = shaped.x_for_index(range.start) - scroll_x;
+            let x1 = shaped.x_for_index(range.end) - scroll_x;
+            fill(
+                Bounds::new(
+                    point(bounds.left() + x0, bounds.top()),
+                    size((x1 - x0).max(px(1.0)), bounds.size.height),
+                ),
+                tokens.selection,
+            )
+        });
+        let caret = (is_active && selection_range.is_none()).then(|| {
+            let x = if is_empty {
+                px(0.0)
+            } else {
+                shaped.x_for_index(cursor) - scroll_x
+            };
+            let pad = px(1.0);
+            let h = (bounds.size.height - pad * 2.0).max(px(10.0));
+            fill(
+                Bounds::new(
+                    point(bounds.left() + x, bounds.top() + pad),
+                    size(CARET_WIDTH, h),
+                ),
+                tokens.accent,
+            )
+        });
+
+        editor.find_geometry.borrow_mut()[self.field.index()] = FindFieldGeometry {
+            bounds: Some(bounds),
+            shaped: Some(shaped.clone()),
+            scroll_x,
+        };
+
+        FindFieldPrepaint {
+            shaped,
+            scroll_x,
+            selection,
+            caret,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mask_bounds = Bounds::new(
+            point(bounds.left(), bounds.top()),
+            size(bounds.size.width + CARET_WIDTH, bounds.size.height),
+        );
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: mask_bounds,
+            }),
+            |window| {
+                if let Some(quad) = prepaint.selection.take() {
+                    window.paint_quad(quad);
+                }
+                let _ = prepaint.shaped.paint(
+                    point(bounds.left() - prepaint.scroll_x, bounds.top()),
+                    bounds.size.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if let Some(quad) = prepaint.caret.take() {
+                    window.paint_quad(quad);
+                }
+            },
+        );
+    }
+}
+
 impl EditorView {
     fn reading_page(&self, window: &Window) -> impl IntoElement {
         let window_width = window.viewport_size().width / px(1.0);
@@ -45,145 +305,189 @@ impl Render for EditorView {
                     find.matches.len()
                 )
             };
-            let query = if find.query.is_empty() {
-                SharedString::from("Find")
-            } else {
-                SharedString::from(find.query.clone())
-            };
-            let replacement = if find.replacement.is_empty() {
-                SharedString::from("Replace with")
-            } else {
-                SharedString::from(find.replacement.clone())
-            };
             let query_active = find.field == FindField::Query && find.editing;
             let replace_active = find.field == FindField::Replacement && find.editing;
-            let query_color = if find.query.is_empty() {
-                self.tokens.dim
-            } else if query_active {
-                self.tokens.ink
+            let has_matches = !find.matches.is_empty();
+            let editor_for_query = cx.entity();
+            let editor_for_replace = editor_for_query.clone();
+            let top_inset = find_bar_top_inset(cfg!(target_os = "macos"));
+            let button_text = if has_matches {
+                self.tokens.accent
             } else {
-                self.tokens.mid
-            };
-            let replacement_color = if find.replacement.is_empty() {
                 self.tokens.dim
-            } else if replace_active {
-                self.tokens.ink
-            } else {
-                self.tokens.mid
             };
+            let button_bg = if has_matches {
+                self.tokens.paper
+            } else {
+                self.tokens.code_bg
+            };
+            let button_cursor = if has_matches {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Arrow
+            };
+            let button_opacity = if has_matches { 1.0 } else { 0.6 };
             div()
                 .id("find-bar")
                 .debug_selector(|| "find-bar".into())
                 .occlude()
                 .font_family(BODY_FONT)
                 .flex()
-                .items_center()
-                .gap_2()
-                .h(px(40.0))
-                .px(px(20.0))
-                .text_size(px(12.0))
+                .flex_col()
+                .pt(px(top_inset))
                 .bg(self.tokens.code_bg)
                 .text_color(self.tokens.mid)
+                .text_size(px(12.0))
                 .child(
                     div()
-                        .id("find-query")
-                        .debug_selector(|| "find-query".into())
-                        .flex_1()
-                        .min_w(px(80.0))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(3.0))
-                        .bg(self.tokens.paper)
-                        .border_1()
-                        .border_color(if query_active {
-                            self.tokens.accent
-                        } else {
-                            self.tokens.rule
-                        })
-                        .cursor(CursorStyle::IBeam)
-                        .text_color(query_color)
-                        .child(query)
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_find_query)),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "find-count".into())
-                        .min_w(px(64.0))
-                        .child(SharedString::from(count)),
-                )
-                .child(
-                    div()
-                        .id("find-prev")
-                        .cursor_pointer()
-                        .child("↑")
-                        .on_click(cx.listener(Self::find_previous_clicked)),
-                )
-                .child(
-                    div()
-                        .id("find-next")
-                        .cursor_pointer()
-                        .child("↓")
-                        .on_click(cx.listener(Self::find_next_clicked)),
-                )
-                .child(
-                    div()
-                        .id("find-case")
-                        .debug_selector(|| "find-case".into())
-                        .cursor_pointer()
-                        .text_color(if find.case_sensitive {
-                            self.tokens.accent
-                        } else {
-                            self.tokens.mid
-                        })
-                        .child("Aa")
-                        .on_click(cx.listener(Self::toggle_find_case)),
-                )
-                .child(
-                    div()
-                        .id("find-replacement")
-                        .debug_selector(|| "find-replacement".into())
-                        .flex_1()
-                        .min_w(px(80.0))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(3.0))
-                        .bg(self.tokens.paper)
-                        .border_1()
-                        .border_color(if replace_active {
-                            self.tokens.accent
-                        } else {
-                            self.tokens.rule
-                        })
-                        .cursor(CursorStyle::IBeam)
-                        .text_color(replacement_color)
-                        .child(replacement)
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::focus_find_replace)),
-                )
-                .child(
-                    div()
-                        .id("find-replace-one")
-                        .debug_selector(|| "find-replace-one".into())
-                        .cursor_pointer()
-                        .text_color(self.tokens.accent)
-                        .child("Replace")
-                        .on_click(cx.listener(Self::replace_one)),
-                )
-                .child(
-                    div()
-                        .id("find-replace-all")
-                        .debug_selector(|| "find-replace-all".into())
-                        .cursor_pointer()
-                        .text_color(self.tokens.accent)
-                        .child("All")
-                        .on_click(cx.listener(Self::replace_all)),
-                )
-                .child(
-                    div()
-                        .id("find-close")
-                        .debug_selector(|| "find-close".into())
-                        .cursor_pointer()
-                        .child("×")
-                        .on_click(cx.listener(Self::close_find_clicked)),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(FIND_BAR_ROW_HEIGHT))
+                        .px(px(20.0))
+                        .child(
+                            div()
+                                .id("find-query")
+                                .debug_selector(|| "find-query".into())
+                                .flex_1()
+                                .min_w(px(64.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(3.0))
+                                .bg(self.tokens.paper)
+                                .border_1()
+                                .border_color(if query_active {
+                                    self.tokens.accent
+                                } else {
+                                    self.tokens.rule
+                                })
+                                .cursor(CursorStyle::IBeam)
+                                .child(FindFieldElement {
+                                    editor: editor_for_query,
+                                    field: FindField::Query,
+                                    placeholder: "Find",
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::focus_find_query),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "find-count".into())
+                                .min_w(px(64.0))
+                                .flex_shrink_0()
+                                .child(SharedString::from(count)),
+                        )
+                        .child(
+                            div()
+                                .id("find-prev")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .child("↑")
+                                .on_click(cx.listener(Self::find_previous_clicked)),
+                        )
+                        .child(
+                            div()
+                                .id("find-next")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .child("↓")
+                                .on_click(cx.listener(Self::find_next_clicked)),
+                        )
+                        .child(
+                            div()
+                                .id("find-case")
+                                .debug_selector(|| "find-case".into())
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .text_color(if find.case_sensitive {
+                                    self.tokens.accent
+                                } else {
+                                    self.tokens.mid
+                                })
+                                .child("Aa")
+                                .on_click(cx.listener(Self::toggle_find_case)),
+                        )
+                        .child(
+                            div()
+                                .id("find-replacement")
+                                .debug_selector(|| "find-replacement".into())
+                                .flex_1()
+                                .min_w(px(64.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(3.0))
+                                .bg(self.tokens.paper)
+                                .border_1()
+                                .border_color(if replace_active {
+                                    self.tokens.accent
+                                } else {
+                                    self.tokens.rule
+                                })
+                                .cursor(CursorStyle::IBeam)
+                                .child(FindFieldElement {
+                                    editor: editor_for_replace,
+                                    field: FindField::Replacement,
+                                    placeholder: "Replace with",
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::focus_find_replace),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("find-replace-one")
+                                        .debug_selector(|| "find-replace-one".into())
+                                        .role(Role::Button)
+                                        .flex_shrink_0()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(self.tokens.rule)
+                                        .bg(button_bg)
+                                        .text_color(button_text)
+                                        .opacity(button_opacity)
+                                        .cursor(button_cursor)
+                                        .child("Replace")
+                                        .on_click(cx.listener(Self::replace_one)),
+                                )
+                                .child(
+                                    div()
+                                        .id("find-replace-all")
+                                        .debug_selector(|| "find-replace-all".into())
+                                        .role(Role::Button)
+                                        .flex_shrink_0()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(self.tokens.rule)
+                                        .bg(button_bg)
+                                        .text_color(button_text)
+                                        .opacity(button_opacity)
+                                        .cursor(button_cursor)
+                                        .child("All")
+                                        .on_click(cx.listener(Self::replace_all)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("find-close")
+                                .debug_selector(|| "find-close".into())
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .child("×")
+                                .on_click(cx.listener(Self::close_find_clicked)),
+                        ),
                 )
         });
 
