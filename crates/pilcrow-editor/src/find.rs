@@ -92,6 +92,14 @@ impl FindState {
         }
     }
 
+    pub(crate) fn ime_owns_movement(&self) -> bool {
+        self.marked.is_some()
+            || self
+                .composition
+                .as_ref()
+                .is_some_and(|comp| !comp.committed && comp.field == self.field)
+    }
+
     pub(crate) fn field_value(&self, field: FindField) -> &str {
         match field {
             FindField::Query => &self.query,

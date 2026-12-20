@@ -4381,4 +4381,197 @@ fn find_ime_collapsed_grapheme_and_enter_guards(cx: &mut TestAppContext) {
             assert_eq!(editor.marked_text_range(window, cx), None);
         });
     });
+
+    // Uncommitted find composition still owns movement even after marked is cleared
+    // (Linux explicit-range DeleteText path).
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(Some(0..3), "にほん", Some(3..3), window, cx);
+            editor.replace_text_in_range(Some(0..3), "", window, cx);
+            let find = editor.find.as_ref().expect("find");
+            assert_eq!(find.marked, None);
+            assert!(
+                find.composition.as_ref().is_some_and(|c| !c.committed),
+                "composition must remain uncommitted"
+            );
+            assert!(find.ime_owns_movement());
+        });
+    });
+    let cursor_before = editor.read_with(&cx, |editor, _| {
+        editor.find.as_ref().expect("find").cursor()
+    });
+    cx.dispatch_action(Left);
+    cx.dispatch_action(InsertNewline);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .cursor()),
+        cursor_before,
+        "Left must be ignored while an uncommitted find composition is active"
+    );
+}
+
+#[gpui::test]
+fn find_geometry_cache_miss_round_trips_agree_before_repaint(cx: &mut TestAppContext) {
+    let long_query = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(4);
+
+    // 1. Empty -> scrolled before repaint: bounds_for_range and character_index_for_point
+    // must agree on the end index and must not overwrite painted placeholder state.
+    let (mut cx, editor) = editor_window(cx, "alpha");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, &long_query, window, cx);
+            let dummy = Bounds::default();
+            let end_rect = editor
+                .bounds_for_range(long_query.len()..long_query.len(), dummy, window, cx)
+                .expect("end rect");
+            let idx = editor
+                .character_index_for_point(end_rect.center(), window, cx)
+                .expect("hit end");
+            assert!(
+                idx >= long_query.len().saturating_sub(1),
+                "empty-to-scrolled pre-paint hit returned {idx}, expected near {}",
+                long_query.len()
+            );
+            let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+            assert!(
+                geom.text.is_none(),
+                "cache miss must not persist unpainted text into find_geometry"
+            );
+        });
+    });
+
+    // 2. Scrolled -> short before repaint: bounds_for_range and character_index_for_point
+    // must agree on index 1 of "にほん" and must not pair it with old scroll_x.
+    redraw(&mut cx);
+    let scrolled_x = editor.read_with(&cx, |editor, _| {
+        editor.find_geometry.borrow()[FindField::Query.index()].scroll_x
+    });
+    assert!(scrolled_x > px(0.0));
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(
+                Some(0..long_query.len()),
+                "にほん",
+                Some(0..3),
+                window,
+                cx,
+            );
+            let dummy = Bounds::default();
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            let idx = editor
+                .character_index_for_point(b1.center(), window, cx)
+                .expect("hit 1");
+            assert_eq!(
+                idx, 1,
+                "scrolled-to-short pre-paint hit must map to index 1, not end of text"
+            );
+            assert_eq!(
+                editor.find_geometry.borrow()[FindField::Query.index()]
+                    .text
+                    .as_deref(),
+                Some(long_query.as_str()),
+                "cache miss must leave painted geometry untouched"
+            );
+            // Cancelling the preedit resets empty find geometry and stale scroll_x.
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+
+    // 3. Cancelling a scrolled preedit in an initially empty field resets scroll_x to 0.
+    cx.dispatch_action(SelectAll);
+    cx.dispatch_action(Backspace);
+    redraw(&mut cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, &long_query, None, window, cx);
+            editor.find_geometry.borrow_mut()[FindField::Query.index()].scroll_x = px(120.0);
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+            let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+            assert_eq!(geom.scroll_x, px(0.0));
+            assert!(geom.text.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+fn inactive_find_bar_step_close_and_reading_handle_document_composition(cx: &mut TestAppContext) {
+    // A. FindNext while !find.editing commits live document preedit before landing on match.
+    let (mut cx, editor) = editor_window(cx, "alpha beta alpha");
+    cx.dispatch_action(Find);
+    cx.simulate_input("alpha");
+    redraw(&mut cx);
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(FindNext);
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "alpha beta alphanihon");
+    });
+    cx.simulate_input("X");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "X beta alphanihon",
+        "typing after FindNext must replace the match instead of overwriting committed preedit"
+    );
+
+    // B. CloseFind while !find.editing leaves an active document composition undisturbed.
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "abc", Some(3..3), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(CloseFind);
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.is_finding());
+        assert!(editor.has_composition());
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "def", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "X beta alphanihondef"
+    );
+
+    // C. ToggleReading while !find.editing commits any live document composition before entering reading mode.
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "xyz", Some(3..3), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(ToggleReading);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert!(!editor.is_finding());
+        assert!(!editor.has_composition());
+        assert!(editor.text().ends_with("xyz"));
+    });
 }

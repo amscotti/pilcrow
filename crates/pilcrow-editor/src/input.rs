@@ -445,12 +445,14 @@ impl EntityInputHandler for EditorView {
                 find.finish_composition();
             }
             if normalized.is_empty() {
+                let field = find.field;
                 let query_changed = if find.composition.is_some() {
                     find.cancel_composition()
                 } else {
                     find.marked = None;
                     false
                 };
+                self.reset_find_geometry_if_empty(field);
                 if query_changed {
                     self.refresh_find(true, Some(window), cx);
                 } else {
@@ -500,8 +502,7 @@ impl EntityInputHandler for EditorView {
                 find.set_selection((abs_start < abs_end).then_some(abs_start), abs_end);
             }
             find.replaced_document = false;
-            let (field, query_changed) = (find.field, find.field == FindField::Query);
-            self.reset_find_geometry_if_empty(field);
+            let query_changed = find.field == FindField::Query;
             if query_changed {
                 self.refresh_find(true, Some(window), cx);
             } else {
