@@ -1035,7 +1035,7 @@ impl EditorView {
     /// Replace the whole document after an explicit Reload. This is a new
     /// document state, so the old history, composition and layout are dropped.
     pub fn replace_document(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.buffer = Buffer::new(text);
+        self.buffer.replace_all(text);
         self.blocks.clear();
         scan_blocks(text, &mut self.blocks);
         self.layout = None;
@@ -1049,16 +1049,22 @@ impl EditorView {
         self.scroll = 0.0;
         self.reveal_pending = true;
         self.stats = compute_stats(text, &self.blocks);
-        self.stats_revision = 0;
+        self.stats_revision = self.buffer.revision();
         self.stats_task = None;
         self.spell.clear();
         self.spell_revision = 0;
         self.spell_task = None;
         self.sentence_cache.borrow_mut().take();
+        if let Some(find) = self.find.as_mut() {
+            find.matches.clear();
+            find.active = None;
+            find.replaced_document = false;
+        }
+        self.refresh_find(false, None, cx);
         self.schedule_spellcheck(cx);
         self.shape_cache.borrow_mut().lines.clear();
         // A wholesale replace does not pass through invalidate_after_edit;
-        // announce it with the fresh buffer's revision.
+        // announce it with the bumped monotonic revision.
         cx.emit(EditorEvent::Edited {
             revision: self.buffer.revision(),
         });
@@ -1398,12 +1404,19 @@ impl EditorView {
     }
 
     fn replace_current_match(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         let Some(find) = self.find.as_ref() else {
             return;
         };
         if find.matches.is_empty() {
             return;
         }
+        self.commit_composition(window);
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
         let replacement = find.replacement.clone();
         if all {
             let ranges = find.matches.clone();
@@ -1727,7 +1740,8 @@ impl EditorView {
                 self.caret = start;
             }
         }
-        self.invalidate_after_edit(old_revision, start, end, edit_end, cx);
+        self.invalidate_after_edit_with_event(old_revision, start, end, edit_end, false, cx);
+        cx.emit(EditorEvent::CompositionEnded);
     }
 
     /// Ends a live composition before a normal edit or command. Leaving a
@@ -1820,15 +1834,36 @@ impl EditorView {
         edit_end: usize,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_after_edit_with_event(
+            old_revision,
+            edit_start,
+            old_edit_end,
+            edit_end,
+            true,
+            cx,
+        );
+    }
+
+    fn invalidate_after_edit_with_event(
+        &mut self,
+        old_revision: u64,
+        edit_start: usize,
+        old_edit_end: usize,
+        edit_end: usize,
+        emit_edited: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.buffer.revision() == old_revision {
             return;
         }
         // Every buffer mutation funnels through here, so this is the one
-        // place Edited is announced. Subscribers run after this update;
-        // nothing on the typing path waits for them.
-        cx.emit(EditorEvent::Edited {
-            revision: self.buffer.revision(),
-        });
+        // place Edited is announced. Cancelled IME compositions revert to
+        // pre-composition bytes and pass `emit_edited = false`.
+        if emit_edited {
+            cx.emit(EditorEvent::Edited {
+                revision: self.buffer.revision(),
+            });
+        }
         let edit_block = block_index_for_offset(&self.blocks, edit_start);
         let mut scan_from = edit_block.saturating_sub(1);
         // Starting inside a fence or frontmatter would parse its content as
@@ -2052,6 +2087,9 @@ impl EditorView {
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find.as_ref().is_some_and(|find| find.editing) {
             self.move_find_cursor(-1, window, cx);
             return;
@@ -2077,6 +2115,9 @@ impl EditorView {
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find.as_ref().is_some_and(|find| find.editing) {
             self.move_find_cursor(1, window, cx);
             return;
@@ -2102,7 +2143,7 @@ impl EditorView {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -2118,7 +2159,7 @@ impl EditorView {
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -2583,7 +2624,7 @@ impl EditorView {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -2858,7 +2899,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -2880,6 +2921,9 @@ impl EditorView {
     }
 
     fn delete_word(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find_editing() {
             if forward {
                 self.delete_find_forward(window, cx);
@@ -2944,7 +2988,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -2963,7 +3007,7 @@ impl EditorView {
     }
 
     fn select_line_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -2981,7 +3025,7 @@ impl EditorView {
     }
 
     fn select_doc_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() {
+        if self.reading || self.find_editing() {
             return;
         }
         self.commit_composition(window);
@@ -3102,6 +3146,9 @@ impl EditorView {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading {
+            return;
+        }
         if self.find_editing() {
             let Some(find) = self.find.as_mut() else {
                 return;
@@ -3371,7 +3418,7 @@ impl EditorView {
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -3380,7 +3427,7 @@ impl EditorView {
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_editing() || self.ime_owns_movement() {
+        if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
         self.commit_composition(window);
@@ -3523,7 +3570,7 @@ impl EditorView {
 
     /// Keyboard equivalent of clicking the task box on the caret's line.
     fn toggle_task_action(&mut self, _: &ToggleTask, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading {
+        if self.reading || self.find_editing() {
             return;
         }
         let index = block_index_for_offset(&self.blocks, self.caret);

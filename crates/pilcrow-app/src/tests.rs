@@ -2457,6 +2457,99 @@ fn browse_versions_loads_snapshots_and_restores_undoably(cx: &mut TestAppContext
     );
 }
 
+#[gpui::test]
+fn cancelling_ime_rearms_autosave_for_prior_dirty_edit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-autosave.md");
+    file::write_atomic(&path, b"abc").expect("fixture");
+
+    let window = open_window_with_disk(cx, "abc", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    // Make a real dirty edit at end of document so autosave is armed.
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("d");
+    assert!(note.read_with(&cx, |note, cx| note.is_dirty(cx)));
+
+    // Start an IME composition before the autosave timer fires; this pauses
+    // the timer while the preedit is active.
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "に", Some(1..1), window, cx);
+        });
+    });
+    assert!(note.read_with(&cx, |note, cx| note.editor.read(cx).has_composition()));
+
+    // Wait past the autosave delay: nothing must be written during composition.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    let (mid, _) = file::read(&path).expect("read during composition");
+    assert_eq!(mid, "abc");
+
+    // Cancel the composition; typing chrome must not be re-hidden, and the
+    // prior dirty edit must be re-armed and autosaved.
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        note.update(cx, |note, _| note.typing_chrome_hidden = false);
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "", Some(0..0), window, cx);
+            editor.unmark_text(window, cx);
+        });
+    });
+    assert!(
+        !note.read_with(&cx, |note, _| note.typing_chrome_hidden),
+        "cancelling IME must not hide typing chrome"
+    );
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+
+    let (after, _) = file::read(&path).expect("read after cancel autosave");
+    assert_eq!(after, "abcd");
+    assert!(!note.read_with(&cx, |note, cx| note.is_dirty(cx)));
+}
+
+#[gpui::test]
+fn cancelling_ime_rearms_draft_for_prior_dirty_edit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+
+    let window = open_window(cx, "", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    let draft_id = note
+        .read_with(&cx, |note, _| note.draft_id.clone())
+        .expect("pathless note has a draft id");
+
+    cx.simulate_input("draft");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "に", Some(1..1), window, cx);
+            editor.replace_and_mark_text_in_range(None, "", Some(0..0), window, cx);
+            editor.unmark_text(window, cx);
+        });
+    });
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+
+    assert_eq!(
+        drafts::read_from(&data, &draft_id).expect("draft saved after IME cancel"),
+        "draft"
+    );
+}
+
 #[test]
 fn version_stamp_formats_relative_buckets() {
     assert_eq!(

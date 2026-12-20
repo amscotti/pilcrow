@@ -120,7 +120,19 @@ pub fn fragment(text: &str) -> String {
                 };
                 let body = source.get(item.marker_end..).unwrap_or_default();
                 let body_html = render_inline_html(body);
-                out.push_str(&format!("<li{depth_attr}>{task}{body_html}</li>\n"));
+                let (class_attr, body_html) = if item.task && item.checked {
+                    let body = if body_html.is_empty() {
+                        body_html
+                    } else {
+                        format!("<del>{body_html}</del>")
+                    };
+                    (" class=\"task-checked\"", body)
+                } else {
+                    ("", body_html)
+                };
+                out.push_str(&format!(
+                    "<li{class_attr}{depth_attr}>{task}{body_html}</li>\n"
+                ));
             }
         }
     }
@@ -378,6 +390,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
 p code, li code, blockquote code { padding: 0.1em 0.3em; background: #eaeae6; border-radius: 3px; }
 ul, ol { padding-left: 1.25rem; }
 .task { color: #6d6d6d; }
+.task-checked del { color: #6d6d6d; }
 hr { border: 0; border-top: 1px solid #c4c4c0; margin: 2rem 0; }
 @media (prefers-color-scheme: dark) {
   body { background: #101011; color: #e6e6e3; }
@@ -385,6 +398,7 @@ hr { border: 0; border-top: 1px solid #c4c4c0; margin: 2rem 0; }
   blockquote { border-color: #3c3c3f; color: #a0a0a0; }
   pre { background: #1e1e21; }
   p code, li code, blockquote code { background: #1e1e21; }
+  .task-checked del { color: #a0a0a0; }
   hr { border-color: #3c3c3f; }
 }
 @media print {
@@ -436,13 +450,23 @@ mod tests {
     fn ordered_and_task_lists_keep_their_shape() {
         let html = fragment("1. first\n2. second\n\n- [x] done\n- [ ] todo");
         assert!(html.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>"));
-        assert!(html.contains("<ul>\n<li><span class=\"task\">☑</span> done</li>"));
+        assert!(html.contains(
+            "<ul>\n<li class=\"task-checked\"><span class=\"task\">☑</span> <del>done</del></li>"
+        ));
         assert!(html.contains("<li><span class=\"task\">☐</span> todo</li>"));
         let ordered_task = fragment("1. [x] done");
         assert_eq!(
             ordered_task,
-            "<ol>\n<li><span class=\"task\">☑</span> done</li>\n</ol>\n"
+            "<ol>\n<li class=\"task-checked\"><span class=\"task\">☑</span> <del>done</del></li>\n</ol>\n"
         );
+        let empty_checked = fragment("- [x] ");
+        assert_eq!(
+            empty_checked,
+            "<ul>\n<li class=\"task-checked\"><span class=\"task\">☑</span> </li>\n</ul>\n"
+        );
+        let doc = document("- [x] done", "Tasks");
+        assert!(doc.contains(".task-checked del { color: #6d6d6d; }"));
+        assert!(doc.contains(".task-checked del { color: #a0a0a0; }"));
         let switched = fragment("- bullet\n1. number");
         assert!(switched.contains("</ul>\n<ol>"));
     }

@@ -49,7 +49,7 @@ prompts for a keychain password. See `docs/RELEASE.md`.
 - **Task lists & editing ergonomics.** `[ ]` and `[x]` remain visible,
   selectable source text; clicking the marker toggles the `X`, and completed
   body text is struck through. Wrapping a selection with `*`, `_`, `` ` ``,
-  `~`, or `"`, `Tab`/`Shift+Tab` list indent/outdent, `⌘/Ctrl+Click` on
+  `~` (inserts `~~`), or `"`, `Tab`/`Shift+Tab` list indent/outdent, `⌘/Ctrl+Click` on
   external links, and visual-line `Home`/`End` work out of the box.
 - **Find and replace.** `⌘F`/`Ctrl+F` opens the in-note bar with highlighted
   matches, next/previous wrapping, case sensitivity, replace, and replace-all

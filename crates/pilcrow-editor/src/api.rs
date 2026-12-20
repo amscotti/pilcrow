@@ -48,9 +48,14 @@ pub fn install_fonts(cx: &mut gpui::App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
     /// The buffer bytes changed: typing, deletion, paste, format, undo,
-    /// redo, an IME mark/commit/cancel, or a whole-document replace.
+    /// redo, an IME mark/commit, or a whole-document replace.
     /// Carries the buffer revision after the edit.
     Edited { revision: u64 },
+    /// A live IME composition was cancelled and reverted to pre-composition
+    /// bytes. Not an edit (does not hide typing chrome or clear discard
+    /// prompts), but lets the window re-arm autosave/draft timers paused
+    /// while the composition was active.
+    CompositionEnded,
     /// The caret or selection moved. Emitted once per distinct
     /// `(caret, anchor)` the paint path observes, coalescing a drag's
     /// intermediate positions between frames.

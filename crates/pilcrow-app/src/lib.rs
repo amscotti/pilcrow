@@ -348,6 +348,10 @@ impl NoteWindow {
                     note.schedule_autosave(cx);
                     note.schedule_draft(cx);
                 }
+                EditorEvent::CompositionEnded => {
+                    note.schedule_autosave(cx);
+                    note.schedule_draft(cx);
+                }
                 EditorEvent::ModeChanged => {
                     note.sync_active_modes(cx);
                 }

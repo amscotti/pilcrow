@@ -153,7 +153,13 @@ pub fn blocks(text: &str) -> Vec<DisplayBlock> {
                         String::new()
                     };
                     let prefix = format!("{indent}{number}{marker}");
-                    let (body_text, spans, links) = extract_inline(body, prefix.len());
+                    let (body_text, mut spans, links) = extract_inline(body, prefix.len());
+                    if item.task && item.checked && !body_text.is_empty() {
+                        spans.push(DisplaySpan {
+                            range: prefix.len()..prefix.len() + body_text.len(),
+                            kind: InlineKind::Strike,
+                        });
+                    }
                     out.push(DisplayBlock {
                         kind: Kind::ListItem,
                         level: 0,
@@ -446,6 +452,40 @@ mod tests {
                 .map(|s| (s.kind, &para.text[s.range.clone()]))
                 .collect::<Vec<_>>(),
             vec![(InlineKind::Strike, "old"), (InlineKind::Italic, "new")]
+        );
+    }
+
+    #[test]
+    fn checked_tasks_emit_strike_span_over_body_only() {
+        let text = "- [x] done **bold**\n- [ ] open\n1. [x] ordered";
+        let out = blocks(text);
+        assert_eq!(out.len(), 3);
+
+        let done = &out[0];
+        assert_eq!(done.text, "☑ done bold");
+        assert_eq!(done.task, Some(true));
+        assert!(done.spans.contains(&DisplaySpan {
+            range: "☑ ".len()..done.text.len(),
+            kind: InlineKind::Strike,
+        }));
+        assert!(done.spans.contains(&DisplaySpan {
+            range: "☑ done ".len().."☑ done bold".len(),
+            kind: InlineKind::Bold,
+        }));
+
+        let open = &out[1];
+        assert_eq!(open.task, Some(false));
+        assert!(open.spans.is_empty());
+
+        let ordered = &out[2];
+        assert_eq!(ordered.text, "1. ☑ ordered");
+        assert_eq!(ordered.task, Some(true));
+        assert_eq!(
+            ordered.spans,
+            vec![DisplaySpan {
+                range: "1. ☑ ".len()..ordered.text.len(),
+                kind: InlineKind::Strike,
+            }]
         );
     }
 }
