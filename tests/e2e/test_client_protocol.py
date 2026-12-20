@@ -1,7 +1,8 @@
-"""Client-protocol tests that do not need a real window.
+"""Client-protocol and harness tests that do not need a real window.
 
-These exercise the transport itself: a timed-out request must not leave a
-stale response in the receive buffer for the next command.
+These exercise the transport itself (a timed-out request must not leave a
+stale response in the receive buffer for the next command) and harness guards
+and environment propagation.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -17,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from conftest import _Launch, _shutdown
+from conftest import _Launch, _child_env, _shutdown
 from pilcrow import DriverTimeout, Pilcrow
 
 pytestmark = pytest.mark.e2e
@@ -62,6 +64,8 @@ def _serve_delayed_then_fresh(
 
 
 def test_timeout_reconnects_instead_of_reading_the_old_response(tmp_path: Path) -> None:
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX sockets are not available on this platform")
     # pytest's tmp_path can exceed the short AF_UNIX path limit; keep the socket
     # in its own short-lived directory and use tmp_path only for artifacts.
     socket_dir = Path(tempfile.mkdtemp(prefix="pc-sock-"))
@@ -153,3 +157,103 @@ def test_a_passed_test_fails_teardown_when_the_app_exits_nonzero(
     assert report["outcome"] == "failed", report
     assert report["exit_code"] == 3, report
     assert report["teardown_error"] == "app exited with status 3", report
+
+
+def _make_launch(tmp_path: Path) -> _Launch:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    home = run_dir / "home"
+    home.mkdir(exist_ok=True)
+    return _Launch(
+        test_id="fake-test",
+        artifacts=artifacts,
+        run_dir=run_dir,
+        home=home,
+        data=run_dir / "data",
+        tmp=run_dir / "tmp",
+        note=run_dir / "note.md",
+        socket_path=run_dir / "driver.sock",
+    )
+
+
+def test_af_unix_protocol_test_skips_when_af_unix_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="AF_UNIX"):
+        test_timeout_reconnects_instead_of_reading_the_old_response(tmp_path)
+
+
+def test_child_env_preserves_explicit_xauthority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    (host_home / ".Xauthority").write_bytes(b"cookie")
+    custom_auth = tmp_path / "custom.Xauthority"
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("XAUTHORITY", str(custom_auth))
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert env["XAUTHORITY"] == str(custom_auth)
+
+
+@pytest.mark.parametrize("initial_value", [None, ""])
+def test_child_env_forwards_host_xauthority_on_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, initial_value: str | None
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    host_auth = host_home / ".Xauthority"
+    host_auth.write_bytes(b"cookie")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(host_home))
+    if initial_value is None:
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+    else:
+        monkeypatch.setenv("XAUTHORITY", initial_value)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert env["XAUTHORITY"] == str(host_auth)
+
+
+def test_child_env_omits_xauthority_when_host_file_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert "XAUTHORITY" not in env
+
+
+def test_child_env_does_not_synthesize_xauthority_off_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    (host_home / ".Xauthority").write_bytes(b"cookie")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+
+    state = _make_launch(tmp_path)
+    env = _child_env(state, "token")
+
+    assert env["HOME"] == str(state.home)
+    assert "XAUTHORITY" not in env

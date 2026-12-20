@@ -106,6 +106,7 @@ pub(crate) struct Acl;
 
 #[cfg(not(target_os = "macos"))]
 impl Acl {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn read(_path: *const std::ffi::c_char) -> Self {
         Self
     }

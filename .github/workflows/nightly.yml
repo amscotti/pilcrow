@@ -82,13 +82,28 @@ jobs:
           key: ${{ runner.os }}-nightly-perf-${{ hashFiles('Cargo.lock') }}
 
       - name: Counting perf fixtures
+        shell: bash
         run: |
+          set -euo pipefail
+          # Fixtures assert structural work bounds (bytes/blocks/lines), not
+          # wall time, so debug mode keeps debug_assertions active while
+          # matching the assertions. spellcheck_walks_a_long_note is gated on
+          # #[cfg(target_os = "macos")] and runs in CI on macos-arm64.
           for filter in \
             million_word \
             long_note \
             hundred_thousand_word \
-            dirty_tracking_stays_exact_on_a_long_note \
-            spellcheck_walks_a_long_note
+            dirty_tracking_stays_exact_on_a_long_note
           do
-            cargo test --workspace --locked "$filter"
+            log=$(mktemp)
+            trap 'rm -f "$log"' EXIT
+            cargo test --workspace --locked "$filter" 2>&1 | tee "$log"
+            passed=$(sed -E 's/\x1b\[[0-9;]*m//g' "$log" | awk '/^test result: ok\. [0-9]+ passed;/ { sum += $4 } END { print sum + 0 }')
+            rm -f "$log"
+            trap - EXIT
+            echo "Perf filter '$filter' passed $passed test(s)."
+            if [ "$passed" -eq 0 ]; then
+              echo "::error::perf filter '$filter' matched 0 passing tests"
+              exit 1
+            fi
           done

@@ -170,10 +170,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-gpui-${{ hashFiles('Cargo.lock') }}
-      - name: Check all targets
-        run: cargo check --workspace --all-targets --locked
-      - name: Check test-driver feature
-        run: cargo check -p pilcrow-app --all-targets --features test-driver --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Test-driver tests
+        run: cargo test -p pilcrow-app --features test-driver --locked
+      - name: Test-driver clippy
+        run: cargo clippy -p pilcrow-app --all-targets --features test-driver --locked -- -D warnings
       - name: Build binary and verify static CRT
         shell: pwsh
         run: |

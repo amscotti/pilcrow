@@ -298,6 +298,13 @@ def _child_env(state: _Launch, token: str) -> dict[str, str]:
         if key.startswith("PILCROW_"):
             del env[key]
 
+    if sys.platform.startswith("linux") and not env.get("XAUTHORITY"):
+        original_home = env.get("HOME")
+        if original_home:
+            xauthority = Path(original_home) / ".Xauthority"
+            if xauthority.is_file():
+                env["XAUTHORITY"] = str(xauthority)
+
     for name in (
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
