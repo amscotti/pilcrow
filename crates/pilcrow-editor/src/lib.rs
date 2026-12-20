@@ -1083,7 +1083,7 @@ impl EditorView {
             self.reading = false;
             cx.emit(EditorEvent::ModeChanged);
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if text == self.buffer.text() {
             self.caret = 0;
@@ -1413,7 +1413,7 @@ impl EditorView {
         if find.matches.is_empty() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let Some(find) = self.find.as_ref() else {
             return;
         };
@@ -1473,7 +1473,7 @@ impl EditorView {
         let text = self.buffer.text();
         let anchor = boundary_at_or_before(text, a11y::byte_for_character(text, anchor_character));
         let focus = boundary_at_or_before(text, a11y::byte_for_character(text, focus_character));
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.anchor = (anchor != focus).then_some(anchor);
         self.caret = focus;
@@ -1492,7 +1492,7 @@ impl EditorView {
         if self.reading {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let range = self.selection_start()..self.selection_end();
         self.replace_range(range, text, EditGroup::Typing, window, cx);
     }
@@ -1501,7 +1501,7 @@ impl EditorView {
         if self.reading {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let len = self.buffer.len();
         self.replace_range(0..len, text, EditGroup::Other, window, cx);
         self.caret = self.buffer.len();
@@ -1747,12 +1747,13 @@ impl EditorView {
     /// Ends a live composition before a normal edit or command. Leaving a
     /// preedit to be overwritten by the next keystroke would lose the one undo
     /// step the commit is owed.
-    pub fn commit_composition(&mut self, window: &mut Window) {
+    pub fn commit_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_composition = self.composition.is_some() || self.marked.is_some();
         let changed = self.finish_composition();
         self.marked = None;
         if had_composition {
             window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(EditorEvent::CompositionEnded);
         }
         if changed {
             window.notify_text_selection_changed(&self.focus_handle);
@@ -2057,7 +2058,7 @@ impl EditorView {
             self.backspace_find(window, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.selection_start() < self.selection_end() {
             self.edit_selection_or("", EditGroup::Backspace, window, cx);
             return;
@@ -2074,7 +2075,7 @@ impl EditorView {
             self.delete_find_forward(window, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.selection_start() < self.selection_end() {
             self.edit_selection_or("", EditGroup::Delete, window, cx);
             return;
@@ -2097,7 +2098,7 @@ impl EditorView {
         if self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_some() && self.selection_start() == self.selection_end() {
             self.anchor = None;
@@ -2125,7 +2126,7 @@ impl EditorView {
         if self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_some() && self.selection_start() == self.selection_end() {
             self.anchor = None;
@@ -2146,7 +2147,7 @@ impl EditorView {
         if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
@@ -2162,7 +2163,7 @@ impl EditorView {
         if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
@@ -2186,7 +2187,7 @@ impl EditorView {
         if self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.move_line(-1, false, window, cx);
     }
@@ -2203,7 +2204,7 @@ impl EditorView {
         if self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.move_line(1, false, window, cx);
     }
@@ -2587,7 +2588,7 @@ impl EditorView {
             cx.notify();
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.ensure_visual_layout(window);
         self.caret = self.visual_line_bounds(self.caret).0;
@@ -2612,7 +2613,7 @@ impl EditorView {
             cx.notify();
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.ensure_visual_layout(window);
         self.caret = self.visual_line_bounds(self.caret).1;
@@ -2627,7 +2628,7 @@ impl EditorView {
         if self.reading || self.find_editing() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.anchor = Some(0);
         self.caret = self.buffer.len();
@@ -2645,7 +2646,7 @@ impl EditorView {
             self.reading_edge(false, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.caret = 0;
         self.anchor = None;
@@ -2663,7 +2664,7 @@ impl EditorView {
             self.reading_edge(true, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.caret = self.buffer.len();
         self.anchor = None;
@@ -2682,7 +2683,7 @@ impl EditorView {
             }
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.selection_start() != self.selection_end() {
             self.edit_selection_or("\n", EditGroup::Other, window, cx);
             return;
@@ -2859,7 +2860,7 @@ impl EditorView {
             self.switch_find_field(window, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.indent_or_outdent_list(true, window, cx) {
             return;
         }
@@ -2888,7 +2889,7 @@ impl EditorView {
             self.switch_find_field(window, cx);
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let _ = self.indent_or_outdent_list(false, window, cx);
     }
 
@@ -2902,7 +2903,7 @@ impl EditorView {
         if self.reading || self.find_editing() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if select && self.anchor.is_none() {
             self.anchor = Some(self.caret);
@@ -2932,7 +2933,7 @@ impl EditorView {
             }
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.selection_start() < self.selection_end() {
             self.edit_selection_or("", EditGroup::Delete, window, cx);
             return;
@@ -2967,7 +2968,7 @@ impl EditorView {
             }
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if self.selection_start() < self.selection_end() {
             self.edit_selection_or("", EditGroup::Delete, window, cx);
             return;
@@ -2991,7 +2992,7 @@ impl EditorView {
         if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         let step = self
             .last_bounds
@@ -3010,7 +3011,7 @@ impl EditorView {
         if self.reading || self.find_editing() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
@@ -3028,7 +3029,7 @@ impl EditorView {
         if self.reading || self.find_editing() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
@@ -3049,7 +3050,7 @@ impl EditorView {
         if self.reading || self.find_editing() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let from = self.selection_start();
         let to = self.selection_end();
         let Some(edit) = format_command(self.buffer.text(), from, to, self.caret, command) else {
@@ -3165,7 +3166,7 @@ impl EditorView {
             }
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let text = self.buffer.text()[self.selection_start()..self.selection_end()].to_owned();
         if text.is_empty() {
             return;
@@ -3192,7 +3193,7 @@ impl EditorView {
         if text.is_empty() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         // The buffer is LF; a paste from another app may carry CRLF.
         let text = text.replace("\r\n", "\n");
         self.edit_selection_or(&text, EditGroup::Paste, window, cx);
@@ -3208,7 +3209,7 @@ impl EditorView {
         {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let old_revision = self.buffer.revision();
         let old_len = self.buffer.len();
         let Some(applied) = self.history.undo(&mut self.buffer) else {
@@ -3227,7 +3228,7 @@ impl EditorView {
         {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let old_revision = self.buffer.revision();
         let old_len = self.buffer.len();
         let Some(applied) = self.history.redo(&mut self.buffer) else {
@@ -3421,7 +3422,7 @@ impl EditorView {
         if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.move_line(-1, true, window, cx);
     }
@@ -3430,7 +3431,7 @@ impl EditorView {
         if self.reading || self.find_editing() || self.ime_owns_movement() {
             return;
         }
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.move_line(1, true, window, cx);
     }
@@ -3581,7 +3582,7 @@ impl EditorView {
         let Some(visual) = task_visual(block, full) else {
             return;
         };
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.toggle_task_range(
             block.start + visual.box_start,
             block.start + visual.box_end,
@@ -3616,7 +3617,7 @@ impl EditorView {
         {
             // A click is an explicit edit boundary. Commit the preedit first
             // so the task toggle cannot replace bytes under a live composition.
-            self.commit_composition(window);
+            self.commit_composition(window, cx);
             self.focus_handle.focus(window, cx);
             self.toggle_task(task, window, cx);
             return;
@@ -3648,7 +3649,7 @@ impl EditorView {
             }
         }
 
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         if event.click_count >= 3 {
             let Some(block) = self

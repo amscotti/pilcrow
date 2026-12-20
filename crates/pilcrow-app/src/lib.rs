@@ -559,7 +559,7 @@ impl NoteWindow {
     /// never bytes the note owns yet.
     fn commit_ime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
-            editor.commit_composition(window);
+            editor.commit_composition(window, cx);
             cx.notify();
         });
     }
@@ -703,7 +703,7 @@ impl NoteWindow {
                 && let Ok(previous) = file::read_bounded(&effective_path, file::MAX_NOTE_BYTES)
                 && !previous.is_empty()
             {
-                let _ = backups::snapshot(&root, &write_path, &previous);
+                let _ = backups::snapshot(&root, &effective_path, &previous);
             }
             #[cfg(feature = "test-driver")]
             if let Some(millis) = std::env::var("PILCROW_TEST_SLOW_SAVE_MS")
@@ -811,8 +811,10 @@ impl NoteWindow {
                         self.draft_first_dirty = None;
                         if let Some(draft_id) = self.draft_id.take() {
                             let root = app_data_root(cx);
+                            let guard = SaveGuard::begin();
                             cx.background_executor()
                                 .spawn(async move {
+                                    let _guard = guard;
                                     drafts::remove_from(&root, &draft_id);
                                 })
                                 .detach();
@@ -1577,7 +1579,14 @@ impl NoteWindow {
         if !self.has_pending_save() && !self.is_dirty(cx) {
             if self.path.is_none() {
                 if let Some(draft_id) = self.draft_id.take() {
-                    drafts::remove_from(&app_data_root(cx), &draft_id);
+                    let root = app_data_root(cx);
+                    let guard = SaveGuard::begin();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _guard = guard;
+                            drafts::remove_from(&root, &draft_id);
+                        })
+                        .detach();
                 }
                 return true;
             }
@@ -2333,12 +2342,14 @@ fn focus_note(cx: &mut App, handle: AnyWindowHandle) -> bool {
 
 /// Conservative non-client frame insets `(side, top, bottom)` in logical
 /// pixels so client-coordinate bounds keep the OS title bar and borders inside
-/// the display work area. Windows draws standard SSD chrome outside the client
-/// rect; macOS uses a transparent title bar and Linux WMs clamp outer frames.
+/// the display work area. `gpui_windows` splits vertical non-client chrome
+/// evenly across top and bottom (~20 px each for standard SSD chrome), so we
+/// reserve 24 px symmetrically for DPI/theme headroom. macOS uses a transparent
+/// title bar and Linux WMs clamp outer frames.
 fn non_client_chrome_inset() -> (f32, f32, f32) {
     #[cfg(target_os = "windows")]
     {
-        (8.0, 32.0, 8.0)
+        (8.0, 24.0, 24.0)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2387,19 +2398,21 @@ fn window_options_for(
             }
         })
     });
-    let default_size = cx
-        .primary_display()
-        .map(|display| usable_display_rect(display.as_ref()))
-        .or_else(|| displays.first().copied())
-        .map(|display| {
-            size(
-                px(1000.0_f32.min(display.width)),
-                px(720.0_f32.min(display.height)),
-            )
-        })
-        .unwrap_or_else(|| size(px(1000.0), px(720.0)));
-    let bounds = restored
-        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, default_size, cx)));
+    let bounds = restored.unwrap_or_else(|| {
+        let usable = cx
+            .primary_display()
+            .map(|display| usable_display_rect(display.as_ref()))
+            .or_else(|| displays.first().copied());
+        if let Some(display) = usable {
+            let frame = session::centered_frame(display, 1000.0, 720.0);
+            WindowBounds::Windowed(Bounds {
+                origin: point(px(frame.x), px(frame.y)),
+                size: size(px(frame.width), px(frame.height)),
+            })
+        } else {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1000.0), px(720.0)), cx))
+        }
+    });
     #[cfg(target_os = "macos")]
     let titlebar = TitlebarOptions {
         title: Some(title.to_owned().into()),

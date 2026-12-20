@@ -78,7 +78,7 @@ impl EntityInputHandler for EditorView {
             return;
         }
         let range = self.byte_range_from_utf16(range_utf16);
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.anchor = (range.start < range.end).then_some(range.start);
         self.caret = range.end;
@@ -181,12 +181,13 @@ impl EntityInputHandler for EditorView {
 
         // A second call after a commit means the platform skipped unmark.
         // Record the composition before treating this as a new edit.
-        let ended_committed = self
+        if self
             .composition
             .as_ref()
-            .is_some_and(|range| range.committed);
-        if ended_committed {
+            .is_some_and(|range| range.committed)
+        {
             let changed = self.finish_composition();
+            cx.emit(EditorEvent::CompositionEnded);
             if changed {
                 window.notify_text_selection_changed(&self.focus_handle);
             }
@@ -280,8 +281,6 @@ impl EntityInputHandler for EditorView {
             if let Some(range) = range_utf16 {
                 let range = self.byte_range_from_utf16(range);
                 self.replace_range(range, "", EditGroup::Delete, window, cx);
-            } else if ended_committed {
-                cx.emit(EditorEvent::CompositionEnded);
             }
             return;
         }
@@ -342,12 +341,13 @@ impl EntityInputHandler for EditorView {
         let new_text = new_text.replace("\r\n", "\n");
         let (range_utf16, new_selected_range) = (_range_utf16, _new_selected_range);
 
-        let ended_committed = self
+        if self
             .composition
             .as_ref()
-            .is_some_and(|range| range.committed);
-        if ended_committed {
+            .is_some_and(|range| range.committed)
+        {
             self.finish_composition();
+            cx.emit(EditorEvent::CompositionEnded);
         }
 
         if new_text.is_empty() {
@@ -357,9 +357,6 @@ impl EntityInputHandler for EditorView {
                 self.cancel_composition(cx);
             } else {
                 self.marked = None;
-                if ended_committed {
-                    cx.emit(EditorEvent::CompositionEnded);
-                }
             }
             self.history.break_group();
             self.desired_x = None;

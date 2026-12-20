@@ -135,6 +135,19 @@ pub fn usable_client_rect(
     }
 }
 
+/// Center a default window size inside `display`, clamping the size down if
+/// `display` is smaller.
+pub fn centered_frame(display: DisplayRect, width: f32, height: f32) -> SavedFrame {
+    let width = width.min(display.width);
+    let height = height.min(display.height);
+    SavedFrame {
+        x: display.x + (display.width - width) / 2.0,
+        y: display.y + (display.height - height) / 2.0,
+        width,
+        height,
+    }
+}
+
 /// Adjust a saved frame for the displays connected now. `None` when the
 /// frame intersects no display (its monitor is gone): the caller falls
 /// back to default placement. Otherwise the frame is nudged fully inside
@@ -425,6 +438,7 @@ mod tests {
         std::fs::write(&real, "words").expect("fixture");
         let dotdot = sub.join("..").join("note.md");
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut windows = vec![
             SavedWindow {
                 path: real.clone(),
@@ -437,6 +451,7 @@ mod tests {
                 ..SavedWindow::default()
             },
         ];
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut recent = vec![real.clone(), dotdot.clone()];
 
         #[cfg(unix)]
@@ -466,14 +481,16 @@ mod tests {
             width: 1024.0,
             height: 728.0,
         };
-        let usable = usable_client_rect(work_area, 8.0, 32.0, 8.0);
+        // gpui_windows splits vertical non-client chrome evenly (~20px top,
+        // ~20px bottom); reserve 24px on each edge for DPI/theme headroom.
+        let usable = usable_client_rect(work_area, 8.0, 24.0, 24.0);
         assert_eq!(
             usable,
             DisplayRect {
                 x: 8.0,
-                y: 32.0,
+                y: 24.0,
                 width: 1008.0,
-                height: 688.0,
+                height: 680.0,
             }
         );
         let cascaded = SavedFrame {
@@ -483,10 +500,23 @@ mod tests {
             height: 720.0,
         };
         let clamped = clamp_frame(cascaded, &[usable]).expect("fits work area");
-        assert!(clamped.y >= 32.0);
-        assert!(clamped.y + clamped.height + 8.0 <= work_area.height);
-        assert!(clamped.x >= 8.0);
+        assert!(clamped.y - 20.0 >= work_area.y);
+        assert!(clamped.y + clamped.height + 20.0 <= work_area.height);
+        assert!(clamped.x - 8.0 >= work_area.x);
         assert!(clamped.x + clamped.width + 8.0 <= work_area.width);
+
+        let default = centered_frame(usable, 1000.0, 720.0);
+        assert_eq!(
+            default,
+            SavedFrame {
+                x: 12.0,
+                y: 24.0,
+                width: 1000.0,
+                height: 680.0,
+            }
+        );
+        assert!(default.y - 20.0 >= work_area.y);
+        assert!(default.y + default.height + 20.0 <= work_area.height);
 
         let tiny = DisplayRect {
             x: 0.0,
@@ -494,6 +524,6 @@ mod tests {
             width: 12.0,
             height: 20.0,
         };
-        assert_eq!(usable_client_rect(tiny, 8.0, 32.0, 8.0), tiny);
+        assert_eq!(usable_client_rect(tiny, 8.0, 24.0, 24.0), tiny);
     }
 }

@@ -2822,13 +2822,16 @@ fn ctrl_tilde_and_ctrl_shift_backtick_both_dispatch_previous_note(cx: &mut TestA
     file::write_atomic(&a, b"alpha").expect("a");
     file::write_atomic(&b, b"beta").expect("b");
 
-    cx.update(|cx| {
-        cx.clear_key_bindings();
-        install_keybindings_for(cx, Platform::Other);
-    });
-    let _wa = open_window_with_disk(cx, "alpha", &a);
+    let wa = open_window_with_disk(cx, "alpha", &a);
     let wb = open_window_with_disk(cx, "beta", &b);
     let mut cx = VisualTestContext::from_window(wb.into(), cx);
+    // Reinstall Platform::Other bindings *after* opening windows because
+    // open_window -> install(cx) appends host-platform bindings on macOS.
+    cx.update(|window, cx| {
+        cx.clear_key_bindings();
+        install_keybindings_for(cx, Platform::Other);
+        window.activate_window();
+    });
 
     let bindings = cx.update(|window, _| window.bindings_for_action(&PreviousNote));
     let last = bindings
@@ -2857,8 +2860,14 @@ fn ctrl_tilde_and_ctrl_shift_backtick_both_dispatch_previous_note(cx: &mut TestA
         "ctrl-shift-` must match PreviousNote on Platform::Other"
     );
 
+    assert_eq!(cx.read(|cx| cx.active_window()), Some(wb.into()));
     cx.simulate_keystrokes("ctrl-~");
     cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| cx.active_window()),
+        Some(wa.into()),
+        "ctrl-~ must dispatch PreviousNote and focus the previous window"
+    );
 }
 
 #[gpui::test]
@@ -3114,4 +3123,178 @@ fn ime_skipped_unmark_empty_mark_rearms_autosave(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_millis(1600));
     cx.run_until_parked();
     assert_eq!(file::read(&path).expect("saved").0, "bん");
+}
+
+#[gpui::test]
+fn commit_composition_on_click_rearms_autosave(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-click-commit.md");
+    file::write_atomic(&path, b"base").expect("fixture");
+    let window = open_window_with_disk(cx, "base", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            editor.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    assert!(note.read_with(&cx, |note, cx| note.editor.read(cx).has_composition()));
+
+    // Clicking on the page calls EditorView::commit_composition without
+    // unmark_text; autosave must still arm and save the committed text.
+    cx.simulate_click(gpui::point(px(200.0), px(200.0)), gpui::Modifiers::none());
+    assert!(!note.read_with(&cx, |note, cx| note.editor.read(cx).has_composition()));
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("saved after click").0, "base你");
+    assert!(!note.read_with(&cx, |note, cx| note.is_dirty(cx)));
+}
+
+#[gpui::test]
+fn commit_composition_on_click_rearms_draft(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+    let window = open_window(cx, "", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    let draft_id = note
+        .read_with(&cx, |note, _| note.draft_id.clone())
+        .expect("pathless note has a draft id");
+
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            editor.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    cx.simulate_click(gpui::point(px(200.0), px(200.0)), gpui::Modifiers::none());
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    assert_eq!(
+        drafts::read_from(&data, &draft_id).expect("draft saved after click commit"),
+        "你"
+    );
+}
+
+#[gpui::test]
+fn ime_skipped_unmark_noop_ranged_replace_rearms_autosave(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-skip-noop-range.md");
+    file::write_atomic(&path, b"a").expect("fixture");
+    let window = open_window_with_disk(cx, "a", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            editor.replace_text_in_range(None, "ん", window, cx);
+            // No-op empty ranged replacement does not bump buffer.revision().
+            editor.replace_text_in_range(Some(1..1), "", window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("saved").0, "aん");
+}
+
+#[gpui::test]
+fn ime_skipped_unmark_same_bytes_replace_rearms_autosave(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-skip-same-bytes.md");
+    file::write_atomic(&path, b"a").expect("fixture");
+    let window = open_window_with_disk(cx, "a", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            editor.replace_text_in_range(None, "ん", window, cx);
+            // Replacing "a" with "a" does not bump buffer.revision().
+            editor.replace_text_in_range(Some(0..1), "a", window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("saved").0, "aん");
+}
+
+#[gpui::test]
+fn open_note_path_retries_when_open_window_closes_mid_flight(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let path = dir.join("race.md");
+    file::write_atomic(&path, b"reopened").expect("fixture");
+
+    let first = open_window_with_disk(cx, "reopened", &path);
+    cx.update(|cx| {
+        // Snapshot sees `first` as open, so the first background pass skips
+        // reading the file. Closing `first` before parking forces the retry.
+        open_note_path(cx, path.clone());
+        let _ = first.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.read(|cx| cx.windows().len()), 1);
+    let reopened = cx.read(|cx| {
+        cx.windows()[0]
+            .downcast::<NoteWindow>()
+            .expect("note window")
+    });
+    let text = reopened
+        .read_with(cx, |note, cx| note.editor.read(cx).text().to_owned())
+        .expect("read reopened");
+    assert_eq!(text, "reopened");
+}
+
+#[gpui::test]
+fn open_note_dialog_keeps_pristine_startup_blank_when_read_fails(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let missing = dir.join("missing.md");
+
+    let blank = open_window(cx, "", None, None);
+    let mut cx = VisualTestContext::from_window(blank.into(), cx);
+    cx.update(|_, cx| set_startup_blank(cx, Some(blank)));
+
+    cx.dispatch_action(Open);
+    assert!(cx.did_prompt_for_paths(), "Open must ask for a note");
+    cx.simulate_path_prompt_response(|_| Some(vec![missing]));
+    cx.run_until_parked();
+
+    let windows = cx.read(|cx| cx.windows());
+    assert_eq!(
+        windows.len(),
+        2,
+        "read error via Open dialog must keep pristine startup blank open"
+    );
+    assert!(windows.iter().any(|w| w.window_id() == blank.window_id()));
+    let error_window = windows
+        .into_iter()
+        .find(|w| w.window_id() != blank.window_id())
+        .expect("error window");
+    let has_error = error_window
+        .read::<NoteWindow, _, _>(&cx, |note, cx| note.read(cx).error.is_some())
+        .expect("read error window");
+    assert!(has_error);
 }
