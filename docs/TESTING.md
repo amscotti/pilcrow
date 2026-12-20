@@ -50,10 +50,10 @@ prove the real app through a real window.
 
 Current local baseline:
 
-- **586 Rust tests** pass across the workspace (**588** with `test-driver`).
+- **587 Rust tests** pass across the workspace (**589** with `test-driver`).
 - **12 Python E2E tests** (5 smoke, 2 transport, 2 trace, 2 crash/recovery,
   1 accessibility).
-- **88.96% line coverage** overall, above the 85% gate.
+- **88.97% line coverage** overall, above the 85% gate.
 - Clippy and formatting are clean.
 
 ---
@@ -264,10 +264,10 @@ Current result:
 
 | Metric | Value |
 |---|---|
-| Lines | **88.96%** |
+| Lines | **88.97%** |
 | Functions | **88.63%** |
-| Regions | **89.47%** |
-| Lines counted | 21,494 |
+| Regions | **89.49%** |
+| Lines counted | 21,532 |
 
 Core modules are mostly above 95%. The app shell and editor are lower because
 GPUI event wiring and platform paths are exercised by real-window E2E. That is

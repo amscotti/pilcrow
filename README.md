@@ -126,7 +126,7 @@ GitHub Actions:
 - `.github/workflows/release.yml` — tag/manual unsigned macOS `.app`,
   Linux `.tar.gz`, Windows `.zip`, checksums, and a GitHub Release.
 
-Current local baseline: **586 tests** (**588** with `test-driver`), **88.96% line coverage**, clippy and fmt
+Current local baseline: **587 tests** (**589** with `test-driver`), **88.97% line coverage**, clippy and fmt
 clean. The testing contract is `docs/TESTING.md`.
 
 ## Documentation

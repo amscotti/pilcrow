@@ -307,13 +307,15 @@ fn strip_at(text: &str, open: &str, close: &str, at: usize) -> Option<FormatEdit
                         open_pos = Some(cursor + run - 1);
                     }
                 } else if open_pos.is_none()
-                    && run == 2
-                    && at == para.start + cursor + 1
-                    && (!is_code_delim || code_span_end(cursor, 2).is_none())
+                    && run >= 2
+                    && at > para.start + cursor
+                    && at < para.start + cursor + run
+                    && (at - (para.start + cursor)) % 2 == 1
+                    && (!is_code_delim || code_span_end(cursor, run).is_none())
                 {
-                    let start = para.start + cursor;
+                    let start = at - 1;
                     return Some(FormatEdit {
-                        range: start..start + 2,
+                        range: start..at + 1,
                         replacement: String::new(),
                         after: Placement::Caret(start),
                     });
@@ -1032,5 +1034,51 @@ mod tests {
         let closed = edit("``x``", 1, 1, 1, Command::Code);
         assert_eq!(closed.range, 1..1);
         assert_eq!(closed.replacement, "``");
+    }
+
+    #[test]
+    fn double_pressing_italic_or_code_at_bold_and_double_backtick_boundaries_toggles_off() {
+        // End inside bold word: "**foo**" (caret 5) -> "**foo****" (6) -> "**foo**" (5).
+        let first = edit("**foo**", 5, 5, 5, Command::Italic);
+        assert_eq!(first.range, 5..5);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(6));
+        let second = edit("**foo****", 6, 6, 6, Command::Italic);
+        assert_eq!(second.range, 5..7);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(5));
+
+        // Start inside bold word: "**foo**" (caret 2) -> "****foo**" (3) -> "**foo**" (2).
+        let first = edit("**foo**", 2, 2, 2, Command::Italic);
+        assert_eq!(first.range, 2..2);
+        assert_eq!(first.replacement, "**");
+        assert_eq!(first.after, Placement::Caret(3));
+        let second = edit("****foo**", 3, 3, 3, Command::Italic);
+        assert_eq!(second.range, 2..4);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(2));
+
+        // Empty bold midpoint (caret 2 in "****") is not stripped by Italic.
+        let mid = edit("****", 2, 2, 2, Command::Italic);
+        assert_eq!(mid.range, 2..2);
+
+        // End and start inside double-backtick span: Code twice toggles cleanly back.
+        let first = edit("``foo``", 5, 5, 5, Command::Code);
+        assert_eq!(first.range, 5..5);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(6));
+        let second = edit("``foo````", 6, 6, 6, Command::Code);
+        assert_eq!(second.range, 5..7);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(5));
+
+        let first = edit("``foo``", 2, 2, 2, Command::Code);
+        assert_eq!(first.range, 2..2);
+        assert_eq!(first.replacement, "``");
+        assert_eq!(first.after, Placement::Caret(3));
+        let second = edit("````foo``", 3, 3, 3, Command::Code);
+        assert_eq!(second.range, 2..4);
+        assert_eq!(second.replacement, "");
+        assert_eq!(second.after, Placement::Caret(2));
     }
 }
