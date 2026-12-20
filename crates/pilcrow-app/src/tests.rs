@@ -1875,6 +1875,7 @@ fn cancelling_close_on_dirty_untitled_note_offers_discard_and_closes_when_confir
             note.discard_recovered(&ClickEvent::default(), window, cx);
         });
     });
+    cx.run_until_parked();
     assert_eq!(
         cx.read(|cx| cx.windows().len()),
         0,
@@ -1936,6 +1937,7 @@ fn discarding_a_recovered_draft_requires_confirmation(cx: &mut TestAppContext) {
             note.discard_recovered(&ClickEvent::default(), window, cx);
         });
     });
+    cx.run_until_parked();
     assert_eq!(cx.read(|cx| cx.windows().len()), 0);
     assert!(drafts::list_from(&root).is_empty());
 }
@@ -2113,9 +2115,11 @@ fn pristine_startup_blank_window_is_closed_when_external_url_opens(cx: &mut Test
     let _other = open_window(cx, "real note", None, None);
     assert_eq!(cx.read(|cx| cx.windows().len()), 2);
 
-    let mut startup_blank = Some(blank);
-    cx.update(|cx| close_startup_untitled_if_pristine(cx, &mut startup_blank));
-    assert!(startup_blank.is_none());
+    cx.update(|cx| {
+        set_startup_blank(cx, Some(blank));
+        close_startup_untitled_if_pristine(cx);
+    });
+    assert!(cx.read(|cx| cx.try_global::<StartupBlank>().and_then(|s| s.0).is_none()));
     assert_eq!(cx.read(|cx| cx.windows().len()), 1);
 }
 
@@ -2566,4 +2570,548 @@ fn version_stamp_formats_relative_buckets() {
         overlays::format_version_stamp(0, 2 * 86_400_000),
         "2 days ago"
     );
+}
+
+#[gpui::test]
+fn open_note_path_closes_pristine_startup_blank_after_read_succeeds(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let note_path = dir.join("opened.md");
+    file::write_atomic(&note_path, b"hello world").expect("fixture");
+
+    let blank = open_window(cx, "", None, None);
+    cx.update(|cx| {
+        set_startup_blank(cx, Some(blank));
+        open_note_path(cx, note_path.clone());
+    });
+    cx.run_until_parked();
+
+    let windows = cx.read(|cx| cx.windows().len());
+    assert_eq!(
+        windows, 1,
+        "pristine startup blank should close once the opened note lands"
+    );
+    let remaining = cx.read(|cx| {
+        cx.windows()[0]
+            .downcast::<NoteWindow>()
+            .expect("note window")
+    });
+    let text = remaining
+        .read_with(cx, |note, cx| note.editor.read(cx).text().to_owned())
+        .expect("read remaining");
+    assert_eq!(text, "hello world");
+}
+
+#[gpui::test]
+fn open_note_path_keeps_pristine_startup_blank_when_read_fails(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let missing = dir.join("does-not-exist.md");
+
+    let blank = open_window(cx, "", None, None);
+    cx.update(|cx| {
+        set_startup_blank(cx, Some(blank));
+        open_note_path(cx, missing);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read(|cx| cx.windows().len()),
+        2,
+        "a failed open must not close the pristine startup blank window"
+    );
+    assert!(
+        blank.read_with(cx, |_, _| true).unwrap_or(false),
+        "startup blank window should remain alive after a failed read"
+    );
+}
+
+#[gpui::test]
+fn open_note_path_does_not_close_dirty_startup_blank(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let note_path = dir.join("second.md");
+    file::write_atomic(&note_path, b"second").expect("fixture");
+
+    let blank = open_window(cx, "", None, None);
+    cx.update(|cx| set_startup_blank(cx, Some(blank)));
+    let mut vcx = VisualTestContext::from_window(blank.into(), cx);
+    vcx.simulate_input("unsaved words");
+    vcx.update(|_, cx| open_note_path(cx, note_path));
+    vcx.run_until_parked();
+
+    assert_eq!(
+        vcx.read(|cx| cx.windows().len()),
+        2,
+        "dirty startup blank must never be auto-closed"
+    );
+}
+
+#[gpui::test]
+fn open_note_path_focuses_existing_note_and_closes_pristine_blank(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let note_path = dir.join("existing.md");
+    file::write_atomic(&note_path, b"existing body").expect("fixture");
+
+    let _existing = open_window_with_disk(cx, "existing body", &note_path);
+    let blank = open_window(cx, "", None, None);
+    cx.update(|cx| {
+        set_startup_blank(cx, Some(blank));
+        open_note_path(cx, note_path);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read(|cx| cx.windows().len()),
+        1,
+        "reopening an already-open note should close the pristine startup blank"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn save_as_refuses_when_symlink_swaps_before_write(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let target_a = dir.join("a.md");
+    let target_other = dir.join("other.md");
+    let link = dir.join("alias.md");
+    file::write_atomic(&target_a, b"original a").expect("target a");
+    file::write_atomic(&target_other, b"precious other").expect("target other");
+    std::os::unix::fs::symlink(&target_a, &link).expect("symlink");
+
+    let _other_window = open_window_with_disk(cx, "precious other", &target_other);
+    let untitled = open_window(cx, "new draft", None, None);
+    let mut cx = VisualTestContext::from_window(untitled.into(), cx);
+    let note = untitled.root(&mut cx).expect("note root");
+
+    let reserved_id = file::identity(&link).expect("reserved id");
+    let target_stamp = file::stamp(&link).expect("stamp");
+    let handle: AnyWindowHandle = untitled.into();
+    assert!(cx.update(|_, cx| reserve_open(cx, &reserved_id, handle)));
+
+    // Swap the symlink to another window's open file before pump_saves writes.
+    fs::remove_file(&link).expect("remove old link");
+    std::os::unix::fs::symlink(&target_other, &link).expect("swap link");
+
+    cx.update(|_, cx| {
+        note.update(cx, |note, cx| {
+            note.queue_save(
+                cx,
+                SaveRequest::adopting(link.clone(), reserved_id.clone(), handle, target_stamp),
+            );
+            note.pump_saves(cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        file::read(&target_other).expect("other intact").0,
+        "precious other",
+        "swapped symlink target must never be overwritten"
+    );
+    let (path, error, owner) = cx.update(|_, cx| {
+        let n = note.read(cx);
+        (
+            n.path().map(Path::to_path_buf),
+            n.error().map(str::to_owned),
+            lookup_open(cx, &reserved_id),
+        )
+    });
+    assert!(path.is_none(), "failed Save As must not adopt the path");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("changed destination")),
+        "expected changed-destination error, got {error:?}"
+    );
+    assert!(
+        owner.is_none(),
+        "failed Save As must release its reservation"
+    );
+}
+
+#[gpui::test]
+fn finish_save_refuses_adoption_without_mutating_note_when_another_window_owns_identity(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let other_path = dir.join("other.md");
+    let chosen_path = dir.join("chosen.md");
+    file::write_atomic(&other_path, b"other note").expect("other");
+    file::write_atomic(&chosen_path, b"chosen").expect("chosen");
+    let other_id = file::identity(&other_path).expect("other id");
+    let chosen_id = file::identity(&chosen_path).expect("chosen id");
+    let disk = file::stamp(&chosen_path).expect("stamp").expect("exists");
+
+    let draft_id = drafts::new_id();
+    drafts::save_to(&data, &draft_id, "draft text").expect("draft");
+
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+    let _other = open_window_with_disk(cx, "other note", &other_path);
+    let untitled = cx.update(|cx| {
+        open_note_window(
+            cx,
+            "draft text",
+            None,
+            None,
+            None,
+            None,
+            Some(draft_id.clone()),
+            true,
+            None,
+        )
+    });
+    let mut cx = VisualTestContext::from_window(untitled.into(), cx);
+    let note = untitled.root(&mut cx).expect("note root");
+    let handle: AnyWindowHandle = untitled.into();
+    assert!(cx.update(|_, cx| reserve_open(cx, &chosen_id, handle)));
+
+    cx.update(|_, cx| {
+        note.update(cx, |note, cx| {
+            let generation = note
+                .save
+                .begin(chosen_path.clone(), Arc::from("draft text"), true);
+            note.finish_save(
+                SaveCompletion {
+                    path: chosen_path.clone(),
+                    identity: Some(chosen_id.clone()),
+                    handle: Some(handle),
+                    generation,
+                    snapshot: Arc::from("draft text"),
+                    from_conflict: false,
+                    autosave: false,
+                    result: Ok((disk, Some(other_id.clone()))),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let (path, identity, recovered, kept_draft, error, reserved_left) = cx.update(|_, cx| {
+        let n = note.read(cx);
+        (
+            n.path().map(Path::to_path_buf),
+            n.identity.clone(),
+            n.recovered,
+            n.draft_id.clone(),
+            n.error().map(str::to_owned),
+            lookup_open(cx, &chosen_id),
+        )
+    });
+    assert!(path.is_none());
+    assert!(identity.is_none());
+    assert!(recovered);
+    assert_eq!(kept_draft.as_deref(), Some(draft_id.as_str()));
+    assert!(
+        drafts::read_from(&data, &draft_id).is_ok(),
+        "draft must survive refused adoption"
+    );
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("already open in another window")),
+        "expected conflict error, got {error:?}"
+    );
+    assert!(reserved_left.is_none(), "reservation must be released");
+}
+
+#[gpui::test]
+fn ctrl_tilde_and_ctrl_shift_backtick_both_dispatch_previous_note(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    file::write_atomic(&a, b"alpha").expect("a");
+    file::write_atomic(&b, b"beta").expect("b");
+
+    cx.update(|cx| {
+        cx.clear_key_bindings();
+        install_keybindings_for(cx, Platform::Other);
+    });
+    let _wa = open_window_with_disk(cx, "alpha", &a);
+    let wb = open_window_with_disk(cx, "beta", &b);
+    let mut cx = VisualTestContext::from_window(wb.into(), cx);
+
+    let bindings = cx.update(|window, _| window.bindings_for_action(&PreviousNote));
+    let last = bindings
+        .last()
+        .expect("PreviousNote binding")
+        .keystrokes()
+        .iter()
+        .map(|ks| ks.unparse(gpui::OperatingSystem::Linux))
+        .collect::<Vec<_>>();
+    assert_eq!(last, vec!["ctrl-shift-`"]);
+
+    // Verify both the Linux/Windows shifted keystroke (`ctrl-~`) and literal
+    // `ctrl-shift-`` resolve to PreviousNote in the NoteWindow context.
+    let matches_for = |spec: &'static str| {
+        let ks = gpui::Keystroke::parse(spec).expect("valid keystroke");
+        bindings
+            .iter()
+            .any(|b| b.keystrokes().len() == 1 && ks.should_match(&b.keystrokes()[0]))
+    };
+    assert!(
+        matches_for("ctrl-~"),
+        "ctrl-~ must match PreviousNote on Platform::Other"
+    );
+    assert!(
+        matches_for("ctrl-shift-`"),
+        "ctrl-shift-` must match PreviousNote on Platform::Other"
+    );
+
+    cx.simulate_keystrokes("ctrl-~");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn browse_versions_ignores_stale_background_completion(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let path = dir.join("versions.md");
+    file::write_atomic(&path, b"current").expect("fixture");
+    backups::snapshot(&data, &path, b"snap one").expect("snap 1");
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+
+    let window = open_window_with_disk(cx, "current", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    // Open modal (gen 1), close it (gen 2), reopen it (gen 3), then let all
+    // background tasks finish; only gen 3 may populate the open modal.
+    cx.update(|window, cx| {
+        note.update(cx, |note, cx| {
+            note.browse_versions(&BrowseVersions, window, cx);
+            note.browse_versions(&BrowseVersions, window, cx);
+            note.browse_versions(&BrowseVersions, window, cx);
+        });
+    });
+    let gen_open = note.read_with(&cx, |note, _| {
+        note.versions_modal.as_ref().expect("modal open").generation
+    });
+    assert_eq!(gen_open, 3);
+
+    cx.run_until_parked();
+    let (loading, count) = note.read_with(&cx, |note, _| {
+        let modal = note.versions_modal.as_ref().expect("modal open");
+        (modal.loading, modal.entries.len())
+    });
+    assert!(!loading);
+    assert_eq!(count, 1);
+
+    // Explicitly simulate a stale generation-1 modal: verifying a mismatching
+    // generation never mutates the active modal's entries.
+    note.update(&mut cx, |note, _| {
+        if let Some(modal) = note.versions_modal.as_mut() {
+            modal.generation = 99;
+            modal.loading = true;
+            modal.entries.clear();
+        }
+        note.versions_generation = 99;
+    });
+    cx.update(|window, cx| {
+        note.update(cx, |note, cx| {
+            // Close & reopen to spawn a task, then advance modal generation
+            // before parking so the in-flight task must be ignored.
+            note.browse_versions(&BrowseVersions, window, cx);
+            note.browse_versions(&BrowseVersions, window, cx);
+            if let Some(modal) = note.versions_modal.as_mut() {
+                modal.generation = 200;
+            }
+            note.versions_generation = 200;
+        });
+    });
+    cx.run_until_parked();
+    let (still_loading, still_empty) = note.read_with(&cx, |note, _| {
+        let modal = note.versions_modal.as_ref().expect("modal open");
+        (modal.loading, modal.entries.is_empty())
+    });
+    assert!(
+        still_loading && still_empty,
+        "stale background completion must not overwrite a newer Versions modal"
+    );
+}
+
+#[gpui::test]
+fn overwrite_conflict_clears_stale_permit_after_edit(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let path = dir.join("conflict.md");
+    file::write_atomic(&path, b"base").expect("fixture");
+
+    let window = open_window_with_disk(cx, "base", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    // External edit A triggers a conflict on Save at revision 1.
+    cx.simulate_input("1");
+    file::write_atomic(&path, b"external A").expect("external A");
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert!(note.read_with(&cx, |note, _| note.conflict));
+
+    // User edits the note again (before render clears the conflict banner) and
+    // external edit B lands.
+    file::write_atomic(&path, b"external B").expect("external B");
+    cx.update(|window, cx| {
+        use gpui::EntityInputHandler as _;
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "2", window, cx);
+        });
+        // While conflict is still true with a stale conflict_revision, clicking
+        // Overwrite must NOT force-replace with the old permit; it must clear
+        // the stale permit and run a normal checked save against self.disk.
+        note.update(cx, |note, cx| {
+            assert!(note.conflict, "conflict still armed before render");
+            note.overwrite_conflict(&ClickEvent::default(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        file::read(&path).expect("external B intact").0,
+        "external B",
+        "stale overwrite permit must not overwrite after the buffer changed"
+    );
+    assert!(
+        note.read_with(&cx, |note, _| note.conflict),
+        "checked save should re-raise conflict for the new revision"
+    );
+}
+
+#[gpui::test]
+fn normal_ime_commit_rearms_autosave_after_unmark(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-commit.md");
+    file::write_atomic(&path, b"base").expect("fixture");
+
+    let window = open_window_with_disk(cx, "base", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            editor.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    // Still awaiting unmark_text: composition is live so autosave waits.
+    assert!(note.read_with(&cx, |note, cx| note.editor.read(cx).has_composition()));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("before unmark").0, "base");
+
+    // unmark_text ends the composition and must emit CompositionEnded so
+    // autosave arms without waiting for another edit.
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.unmark_text(window, cx);
+        });
+    });
+    assert!(!note.read_with(&cx, |note, cx| note.editor.read(cx).has_composition()));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+
+    assert_eq!(file::read(&path).expect("after unmark").0, "base你");
+    assert!(!note.read_with(&cx, |note, cx| note.is_dirty(cx)));
+}
+
+#[gpui::test]
+fn normal_ime_commit_rearms_draft_after_unmark(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+
+    let window = open_window(cx, "", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    let draft_id = note
+        .read_with(&cx, |note, _| note.draft_id.clone())
+        .expect("pathless note has a draft id");
+
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "kanji", Some(5..5), window, cx);
+            editor.replace_text_in_range(None, "漢字", window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    assert!(
+        drafts::read_from(&data, &draft_id).is_err(),
+        "draft must wait until unmark_text finishes the composition"
+    );
+
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.unmark_text(window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+
+    assert_eq!(
+        drafts::read_from(&data, &draft_id).expect("draft saved after unmark"),
+        "漢字"
+    );
+}
+
+#[gpui::test]
+fn ime_skipped_unmark_empty_replace_rearms_autosave(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-skip-replace.md");
+    file::write_atomic(&path, b"a").expect("fixture");
+    let window = open_window_with_disk(cx, "a", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            editor.replace_text_in_range(None, "ん", window, cx);
+            editor.replace_text_in_range(None, "", window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("saved").0, "aん");
+}
+
+#[gpui::test]
+fn ime_skipped_unmark_empty_mark_rearms_autosave(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new();
+    let path = dir.join("ime-skip-mark.md");
+    file::write_atomic(&path, b"b").expect("fixture");
+    let window = open_window_with_disk(cx, "b", &path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        let editor = note.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            editor.replace_text_in_range(None, "ん", window, cx);
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert_eq!(file::read(&path).expect("saved").0, "bん");
 }

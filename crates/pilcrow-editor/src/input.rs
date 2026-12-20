@@ -134,6 +134,7 @@ impl EntityInputHandler for EditorView {
         self.history.break_group();
         if had_composition {
             window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(EditorEvent::CompositionEnded);
         }
         if changed {
             window.notify_text_selection_changed(&self.focus_handle);
@@ -180,11 +181,11 @@ impl EntityInputHandler for EditorView {
 
         // A second call after a commit means the platform skipped unmark.
         // Record the composition before treating this as a new edit.
-        if self
+        let ended_committed = self
             .composition
             .as_ref()
-            .is_some_and(|range| range.committed)
-        {
+            .is_some_and(|range| range.committed);
+        if ended_committed {
             let changed = self.finish_composition();
             if changed {
                 window.notify_text_selection_changed(&self.focus_handle);
@@ -279,6 +280,8 @@ impl EntityInputHandler for EditorView {
             if let Some(range) = range_utf16 {
                 let range = self.byte_range_from_utf16(range);
                 self.replace_range(range, "", EditGroup::Delete, window, cx);
+            } else if ended_committed {
+                cx.emit(EditorEvent::CompositionEnded);
             }
             return;
         }
@@ -339,11 +342,11 @@ impl EntityInputHandler for EditorView {
         let new_text = new_text.replace("\r\n", "\n");
         let (range_utf16, new_selected_range) = (_range_utf16, _new_selected_range);
 
-        if self
+        let ended_committed = self
             .composition
             .as_ref()
-            .is_some_and(|range| range.committed)
-        {
+            .is_some_and(|range| range.committed);
+        if ended_committed {
             self.finish_composition();
         }
 
@@ -354,6 +357,9 @@ impl EntityInputHandler for EditorView {
                 self.cancel_composition(cx);
             } else {
                 self.marked = None;
+                if ended_committed {
+                    cx.emit(EditorEvent::CompositionEnded);
+                }
             }
             self.history.break_group();
             self.desired_x = None;

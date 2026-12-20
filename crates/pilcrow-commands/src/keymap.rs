@@ -216,6 +216,7 @@ pub fn install_app_keybindings_for(cx: &mut App, platform: Platform) {
         close,
         next_note,
         previous_note,
+        previous_note_alt,
         size_up,
         size_up_plus,
         size_down,
@@ -228,6 +229,7 @@ pub fn install_app_keybindings_for(cx: &mut App, platform: Platform) {
             "cmd-w",
             "cmd-`",
             "cmd-shift-`",
+            None,
             "cmd-=",
             "cmd-+",
             "cmd--",
@@ -240,6 +242,10 @@ pub fn install_app_keybindings_for(cx: &mut App, platform: Platform) {
             "ctrl-w",
             "ctrl-`",
             "ctrl-shift-`",
+            // On US keyboards Linux (and Windows) fold Shift+` into `~` and
+            // clear `modifiers.shift`. Keep `ctrl-shift-`` last so menus and
+            // the Command Palette still display the familiar chord label.
+            Some("ctrl-~"),
             "ctrl-=",
             "ctrl-+",
             "ctrl--",
@@ -249,6 +255,13 @@ pub fn install_app_keybindings_for(cx: &mut App, platform: Platform) {
         ),
     };
 
+    if let Some(previous_note_alt) = previous_note_alt {
+        cx.bind_keys([KeyBinding::new(
+            previous_note_alt,
+            PreviousNote,
+            Some("NoteWindow"),
+        )]);
+    }
     cx.bind_keys([
         KeyBinding::new(new_note, NewNote, Some("NoteWindow")),
         KeyBinding::new(open, Open, Some("NoteWindow")),
