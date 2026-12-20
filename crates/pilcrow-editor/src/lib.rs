@@ -1187,7 +1187,7 @@ impl EditorView {
         };
         // Commit any live document IME composition before moving the caret
         // onto a match (reachable when the bar is open but not editing).
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         self.history.break_group();
         self.anchor = (range.start < range.end).then_some(range.start);
         self.caret = range.end;
@@ -1313,7 +1313,7 @@ impl EditorView {
         }
         // Commit any live document IME composition before switching the
         // shared EntityInputHandler to the find bar.
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         if let Some(find) = self.find.as_mut() {
             find.finish_composition();
             find.editing = true;
@@ -1402,7 +1402,7 @@ impl EditorView {
         let hit = self.find_hit_test_offset(field, event.position);
         // Commit any live document IME composition before switching the
         // shared EntityInputHandler back to the find bar.
-        self.commit_composition(window);
+        self.commit_composition(window, cx);
         let Some(find) = self.find.as_mut() else {
             return;
         };
@@ -1894,7 +1894,7 @@ impl EditorView {
             }
         }
         if entering {
-            self.commit_composition(window);
+            self.commit_composition(window, cx);
         }
         self.reading = entering;
         if entering && let Some(find) = self.find.take() {
