@@ -3609,3 +3609,969 @@ fn selection_actions_are_ignored_in_reading_view(cx: &mut TestAppContext) {
         recorded.borrow()
     );
 }
+
+#[gpui::test]
+fn find_field_selection_select_all_word_delete_copy_and_cut(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    cx.dispatch_action(Find);
+    cx.simulate_input("one two three");
+    redraw(&mut cx);
+
+    // SelectAll selects the entire query without touching document selection.
+    cx.dispatch_action(SelectAll);
+    editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find");
+        assert_eq!(find.selected_text(), "one two three");
+        assert_eq!(editor.selection(), None);
+    });
+
+    // Empty clipboard sentinel: typing replaces the full selection.
+    cx.simulate_input("red green blue");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_query().to_owned()),
+        "red green blue"
+    );
+
+    // Left / Right / SelectLeft / SelectRight / SelectWordLeft / Home / End.
+    cx.dispatch_action(Home);
+    cx.dispatch_action(SelectWordRight);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .selected_text()
+            .to_owned()),
+        "red "
+    );
+
+    // Copy copies only the selected range.
+    cx.dispatch_action(Copy);
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("red ".to_owned())
+    );
+
+    // Collapsing with Left keeps query intact and clears selection; Copy/Cut with
+    // no selection must not clobber the clipboard or wipe the field.
+    cx.dispatch_action(Left);
+    cx.dispatch_action(Copy);
+    cx.dispatch_action(Cut);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_query().to_owned()),
+        "red green blue"
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("red ".to_owned())
+    );
+
+    // SelectWordRight + Cut removes only the selected range and copies it.
+    cx.dispatch_action(SelectWordRight);
+    cx.dispatch_action(Cut);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_query().to_owned()),
+        "green blue"
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("red ".to_owned())
+    );
+
+    // BackspaceWord and DeleteWord delete whole words (not single graphemes).
+    cx.dispatch_action(End);
+    cx.dispatch_action(BackspaceWord);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_query().to_owned()),
+        "green "
+    );
+    cx.dispatch_action(Home);
+    cx.dispatch_action(DeleteWord);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_query().to_owned()),
+        ""
+    );
+
+    // Replacement field supports SelectAll, SelectLeft, and Backspace on selection.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("hello world");
+    cx.dispatch_action(SelectAll);
+    cx.dispatch_action(Backspace);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .replacement
+            .clone()),
+        ""
+    );
+
+    // Document bytes stay untouched throughout.
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "alpha beta gamma"
+    );
+}
+
+#[gpui::test]
+fn find_field_mouse_click_double_triple_click_and_drag(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    cx.dispatch_action(Find);
+    cx.simulate_input("one two three");
+    redraw(&mut cx);
+
+    let query_bounds = cx.debug_bounds("find-query").expect("find-query bounds");
+    let text_center = point(query_bounds.left() + px(24.0), query_bounds.center().y);
+
+    // Double-click selects a word and 1px jitter before mouse-up must not collapse it.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: text_center,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: point(text_center.x + px(1.0), text_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::default(),
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(text_center.x + px(1.0), text_center.y),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+    });
+    let word = editor.read_with(&cx, |editor, _| {
+        editor
+            .find
+            .as_ref()
+            .expect("find")
+            .selected_text()
+            .to_owned()
+    });
+    assert!(
+        word.len() >= 2,
+        "double-click should keep full word selected across 1px jitter, got {word:?}"
+    );
+
+    // Triple-click selects the entire field and 1px jitter before mouse-up must not collapse it.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: text_center,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 3,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: point(text_center.x + px(1.0), text_center.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::default(),
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(text_center.x + px(1.0), text_center.y),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 3,
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .selected_text()
+            .to_owned()),
+        "one two three"
+    );
+
+    // Drag selects a range inside the field and ends cleanly on mouse up.
+    let drag_start = point(query_bounds.left() + px(8.0), query_bounds.center().y);
+    let drag_end = point(query_bounds.left() + px(72.0), query_bounds.center().y);
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: drag_start,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: drag_end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: gpui::Modifiers::default(),
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: drag_end,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+    });
+    editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find");
+        assert!(!find.drag_selecting);
+        assert!(find.selection().is_some(), "drag should select a range");
+    });
+
+    // Shift-click extends from anchor to the end.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(query_bounds.right() - px(4.0), query_bounds.center().y),
+        modifiers: gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(query_bounds.right() - px(4.0), query_bounds.center().y),
+        modifiers: gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        click_count: 1,
+    });
+    editor.read_with(&cx, |editor, _| {
+        let find = editor.find.as_ref().expect("find");
+        assert_eq!(find.field_cursor(FindField::Query), find.query.len());
+        assert!(find.selection().is_some());
+    });
+}
+
+#[gpui::test]
+fn find_field_ime_composition_commit_cancel_and_bounds(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "にほん one にほん 日本語 end");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+
+    // Placeholder paint must never cache placeholder glyphs as real field text.
+    editor.read_with(&cx, |editor, _| {
+        let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+        assert!(geom.bounds.is_some());
+        assert!(geom.text.is_none());
+        assert!(geom.shaped.is_none());
+    });
+
+    // Start marked composition in the empty query field and query bounds
+    // synchronously BEFORE repaint (matching AppKit setMarkedText: ->
+    // firstRectForCharacterRange:).
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "にほん", Some(0..3), window, cx);
+            assert_eq!(editor.find_query(), "にほん");
+            assert_eq!(editor.marked_text_range(window, cx), Some(0..3));
+            let sel = editor
+                .selected_text_range(false, window, cx)
+                .expect("find selection");
+            assert_eq!(sel.range, 0..3);
+            let dummy = Bounds::default();
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            let b2 = editor
+                .bounds_for_range(2..2, dummy, window, cx)
+                .expect("b2");
+            let b3 = editor
+                .bounds_for_range(3..3, dummy, window, cx)
+                .expect("b3");
+            assert!(
+                b0.left() < b1.left() && b1.left() < b2.left() && b2.left() < b3.left(),
+                "CJK caret X must advance monotonically: {b0:?}, {b1:?}, {b2:?}, {b3:?}"
+            );
+            let sel_bounds = editor.selection_bounds_for_range(0..3, dummy, window, cx);
+            assert_eq!(sel_bounds.len(), 1);
+            assert!(
+                sel_bounds[0].size.width > px(20.0),
+                "3 CJK glyphs must span > 20px, got {:?}",
+                sel_bounds[0]
+            );
+            assert_eq!(
+                editor.character_index_for_point(b1.center(), window, cx),
+                Some(1)
+            );
+        });
+    });
+
+    // Up/Down must not step matches while find.marked is active.
+    let active_before = editor.read_with(&cx, |editor, _| editor.active_find_match());
+    assert!(active_before.is_some());
+    cx.dispatch_action(Down);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before,
+        "Down must be ignored while find.marked is active"
+    );
+    cx.dispatch_action(Up);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before,
+        "Up must be ignored while find.marked is active"
+    );
+
+    // Empty mark cancels composition and restores original query.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(editor.find_query(), "");
+            assert_eq!(editor.marked_text_range(window, cx), None);
+        });
+    });
+
+    // New composition committed via replace_text_in_range matches document bytes.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+            editor.replace_text_in_range(None, "日本語", window, cx);
+            assert_eq!(editor.find_query(), "日本語");
+            assert_eq!(editor.find_matches(), std::slice::from_ref(&(24..33)));
+            editor.unmark_text(window, cx);
+            assert_eq!(editor.marked_text_range(window, cx), None);
+        });
+    });
+
+    // Combining grapheme sequence snaps UTF-16 ranges to grapheme boundaries.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(Some(0..3), "e\u{0301}x", window, cx);
+            assert_eq!(editor.find_query(), "e\u{0301}x");
+            editor.set_selected_text_range(0..1, window, cx);
+            let sel = editor
+                .selected_text_range(false, window, cx)
+                .expect("snapped selection");
+            assert_eq!(
+                sel.range,
+                0..2,
+                "range inside combining mark must snap to the full grapheme"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn clicking_page_blurs_find_bar_without_closing_it(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "cat one cat two");
+    cx.dispatch_action(Find);
+    cx.simulate_input("cat");
+    redraw(&mut cx);
+
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    editor.read_with(&cx, |editor, _| {
+        assert!(
+            editor.is_finding(),
+            "clicking page must leave find bar open"
+        );
+        assert!(
+            !editor.find_editing(),
+            "clicking page must blur find bar editing"
+        );
+        assert_eq!(editor.find_matches().len(), 2);
+    });
+
+    // Typing goes to the document now, not the find bar.
+    cx.dispatch_action(DocEnd);
+    cx.simulate_input(" cat");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "cat one cat two cat"
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.find_matches().len()),
+        3
+    );
+
+    // Clicking back into the query field re-focuses editing.
+    let query_bounds = cx.debug_bounds("find-query").expect("find-query bounds");
+    cx.simulate_click(query_bounds.center(), gpui::Modifiers::default());
+    assert!(editor.read_with(&cx, |editor, _| editor.find_editing()));
+
+    // Esc closes the bar.
+    cx.dispatch_action(CloseFind);
+    assert!(!editor.read_with(&cx, |editor, _| editor.is_finding()));
+}
+
+#[gpui::test]
+fn replace_and_all_buttons_are_distinct_and_clear_traffic_lights(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    cx.dispatch_action(Find);
+    cx.simulate_input("alpha");
+    redraw(&mut cx);
+
+    let bar = cx.debug_bounds("find-bar").expect("find-bar bounds");
+    let query = cx.debug_bounds("find-query").expect("find-query bounds");
+    let replace_one = cx
+        .debug_bounds("find-replace-one")
+        .expect("find-replace-one bounds");
+    let replace_all = cx
+        .debug_bounds("find-replace-all")
+        .expect("find-replace-all bounds");
+
+    assert!(
+        replace_one.right() + px(4.0) <= replace_all.left(),
+        "Replace ({replace_one:?}) and All ({replace_all:?}) must be visibly separated"
+    );
+    assert!(
+        paint::find_bar_top_inset(true) >= 34.0,
+        "macOS find bar top inset must clear traffic lights"
+    );
+    assert_eq!(paint::find_bar_top_inset(false), 0.0);
+    if cfg!(target_os = "macos") {
+        assert!(
+            query.top() >= bar.top() + px(34.0),
+            "macOS find-query ({query:?}) must sit below traffic lights"
+        );
+    }
+
+    // Reopening with no matches keeps both buttons visible, separated, and functional no-ops.
+    cx.dispatch_action(SelectAll);
+    cx.simulate_input("missing");
+    redraw(&mut cx);
+    let before = editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_matches().is_empty());
+        (
+            editor.text().to_owned(),
+            editor.buffer.revision(),
+            editor.history.undo_steps(),
+        )
+    });
+    let replace_one = cx
+        .debug_bounds("find-replace-one")
+        .expect("find-replace-one bounds");
+    let replace_all = cx
+        .debug_bounds("find-replace-all")
+        .expect("find-replace-all bounds");
+    cx.simulate_click(replace_one.center(), gpui::Modifiers::default());
+    cx.simulate_click(replace_all.center(), gpui::Modifiers::default());
+    let after = editor.read_with(&cx, |editor, _| {
+        (
+            editor.text().to_owned(),
+            editor.buffer.revision(),
+            editor.history.undo_steps(),
+        )
+    });
+    assert_eq!(
+        after, before,
+        "clicking disabled Replace/All with no matches must be a no-op"
+    );
+}
+
+#[gpui::test]
+fn find_bar_and_reading_view_stay_mutually_exclusive(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    cx.dispatch_action(Find);
+    cx.simulate_input("beta");
+    assert!(editor.read_with(&cx, |editor, _| editor.is_finding()));
+
+    // Entering Reading view via ToggleReading closes Find and remembers the query.
+    cx.dispatch_action(ToggleReading);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert!(!editor.is_finding());
+        assert!(!editor.find_editing());
+        assert_eq!(
+            editor.last_find.as_ref().map(|(q, _, _)| q.as_str()),
+            Some("beta")
+        );
+    });
+
+    // Opening Find from Reading view exits Reading view and restores editing.
+    cx.dispatch_action(Find);
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.reading);
+        assert!(editor.is_finding());
+        assert!(editor.find_editing());
+        assert_eq!(editor.find_query(), "beta");
+    });
+
+    // Restoring view state into Reading view also closes Find.
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.restore_view_state(0, None, 0.0, true, false, false, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert!(!editor.is_finding());
+        assert!(!editor.find_editing());
+        assert_eq!(
+            editor.last_find.as_ref().map(|(q, _, _)| q.as_str()),
+            Some("beta")
+        );
+    });
+}
+
+#[gpui::test]
+fn multiline_replacement_text_does_not_panic_on_paint(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta");
+    cx.dispatch_action(Find);
+    cx.simulate_input("beta");
+    cx.simulate_keystrokes("tab");
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("foo\nbar\rbaz".to_owned()));
+    });
+    cx.dispatch_action(Paste);
+    assert_eq!(
+        paint::find_display_text("foo\nbar\rbaz"),
+        "foo bar baz",
+        "single-line display text must replace CR/LF with spaces"
+    );
+    redraw(&mut cx);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .replacement
+            .clone()),
+        "foo\nbar\rbaz"
+    );
+}
+
+#[gpui::test]
+fn find_caret_and_page_caret_follow_editing_and_focus(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha beta gamma");
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.last_page_caret_painted.get());
+    });
+
+    // Opening Find with empty query (no document selection) suppresses the page caret
+    // and paints only the active query-field caret.
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [true, false]);
+    });
+
+    // Blurring the editor focus handle suppresses both carets even while find.editing is true.
+    cx.update(|window, cx| {
+        let other = cx.focus_handle();
+        other.focus(window, cx);
+    });
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [false, false]);
+    });
+
+    // Clicking the page re-focuses the editor, blurs find editing, and restores the page caret.
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.is_finding());
+        assert!(!editor.find_editing());
+        assert!(editor.last_page_caret_painted.get());
+        assert_eq!(editor.last_find_caret_painted.get(), [false, false]);
+    });
+}
+
+#[gpui::test]
+fn open_find_commits_live_document_composition(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello ");
+    cx.dispatch_action(End);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(Find);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.is_finding());
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "hello nihon");
+    });
+}
+
+#[gpui::test]
+fn scrolled_find_field_clips_ime_bounds_and_maps_clicks(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "alpha");
+    let long_query = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(4);
+    cx.dispatch_action(Find);
+    cx.simulate_input(&long_query);
+    redraw(&mut cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let (bounds, scroll_x) = {
+                let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+                (geom.bounds.expect("query bounds"), geom.scroll_x)
+            };
+            assert!(
+                scroll_x > px(0.0),
+                "expected long query to scroll horizontally, got scroll_x={scroll_x:?}"
+            );
+            let dummy = Bounds::default();
+            let start_rect = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("start rect");
+            let end_rect = editor
+                .bounds_for_range(long_query.len()..long_query.len(), dummy, window, cx)
+                .expect("end rect");
+            assert!(
+                start_rect.left() >= bounds.left() && start_rect.right() <= bounds.right(),
+                "scrolled-out start rect {start_rect:?} must be clamped inside {bounds:?}"
+            );
+            assert!(
+                end_rect.left() >= bounds.left() && end_rect.right() <= bounds.right(),
+                "end rect {end_rect:?} must be clamped inside {bounds:?}"
+            );
+            assert!(
+                editor
+                    .selection_bounds_for_range(0..3, dummy, window, cx)
+                    .is_empty(),
+                "off-screen left selection range must clip to empty"
+            );
+            let near_end = point(bounds.right() - px(4.0), bounds.center().y);
+            let idx = editor
+                .character_index_for_point(near_end, window, cx)
+                .expect("hit near end");
+            assert!(
+                idx > long_query.len() / 2,
+                "hit near right edge of scrolled field returned {idx}, expected near {}",
+                long_query.len()
+            );
+
+            // Moving selection to the start without repaint must recompute
+            // scroll_x for synchronous IME/selection bounds.
+            editor.set_selected_text_range(0..3, window, cx);
+            let sel_start = editor.selection_bounds_for_range(0..3, dummy, window, cx);
+            assert_eq!(
+                sel_start.len(),
+                1,
+                "selection_bounds_for_range(0..3) must be non-empty after moving selection to start without redraw"
+            );
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b3 = editor
+                .bounds_for_range(3..3, dummy, window, cx)
+                .expect("b3");
+            assert!(
+                b0.left() < b3.left(),
+                "bounds_for_range must advance monotonically after jumping to start: {b0:?} vs {b3:?}"
+            );
+
+            // Clearing a scrolled field without repaint must reset stale scroll_x.
+            editor.replace_text_in_range(Some(0..long_query.len()), "", window, cx);
+            assert_eq!(
+                editor.find_geometry.borrow()[FindField::Query.index()].scroll_x,
+                px(0.0),
+                "clearing a scrolled find field must reset scroll_x"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn clicking_find_field_commits_live_document_composition(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello world");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+
+    // Click the page to blur find editing while keeping the bar open.
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    assert!(!editor.read_with(&cx, |editor, _| editor.find_editing()));
+    assert!(editor.read_with(&cx, |editor, _| editor.is_finding()));
+
+    // Start a live IME preedit on the page.
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+
+    // Clicking find-query must commit the document composition first.
+    let query_bounds = cx.debug_bounds("find-query").expect("find-query bounds");
+    cx.simulate_click(query_bounds.center(), gpui::Modifiers::default());
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.find_editing());
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "hello worldnihon");
+    });
+
+    // Closing Find leaves arrows and typing working without overwriting the preedit.
+    cx.dispatch_action(CloseFind);
+    let caret_before = editor.read_with(&cx, |editor, _| editor.caret);
+    cx.dispatch_action(Left);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret),
+        caret_before - 1,
+        "Left must move the caret after CloseFind"
+    );
+    cx.simulate_input("!");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "hello worldniho!n",
+        "typing must insert at caret instead of overwriting committed preedit"
+    );
+}
+
+#[gpui::test]
+fn find_ime_collapsed_grapheme_and_enter_guards(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "foo bar");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            // Collapsed caret inside combining grapheme stays collapsed at grapheme start.
+            editor.replace_and_mark_text_in_range(None, "e\u{0301}x", Some(1..1), window, cx);
+            let sel = editor
+                .selected_text_range(false, window, cx)
+                .expect("find selection");
+            assert_eq!(
+                sel.range,
+                0..0,
+                "collapsed caret inside combining mark must stay collapsed"
+            );
+            let dummy = Bounds::default();
+            let b0 = editor
+                .bounds_for_range(0..0, dummy, window, cx)
+                .expect("b0");
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            assert_eq!(
+                b0.left(),
+                b1.left(),
+                "bounds_for_range must snap intra-grapheme offset to grapheme start"
+            );
+        });
+    });
+
+    // Enter and Shift-Enter are ignored while find.marked is active.
+    let active_before = editor.read_with(&cx, |editor, _| editor.active_find_match());
+    cx.dispatch_action(InsertNewline);
+    cx.dispatch_action(ShiftEnter);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.active_find_match()),
+        active_before
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "foo bar"
+    );
+
+    // Replacing a match while find has a live composition finishes find.marked.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(Some(0..3), "foo", None, window, cx);
+            assert!(editor.marked_text_range(window, cx).is_some());
+            editor.replace_current_match(false, window, cx);
+            assert_eq!(editor.marked_text_range(window, cx), None);
+        });
+    });
+
+    // Uncommitted find composition still owns movement even after marked is cleared
+    // (Linux explicit-range DeleteText path).
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(Some(0..3), "にほん", Some(3..3), window, cx);
+            editor.replace_text_in_range(Some(0..3), "", window, cx);
+            let find = editor.find.as_ref().expect("find");
+            assert_eq!(find.marked, None);
+            assert!(
+                find.composition.as_ref().is_some_and(|c| !c.committed),
+                "composition must remain uncommitted"
+            );
+            assert!(find.ime_owns_movement());
+        });
+    });
+    let cursor_before = editor.read_with(&cx, |editor, _| {
+        editor.find.as_ref().expect("find").cursor()
+    });
+    cx.dispatch_action(Left);
+    cx.dispatch_action(InsertNewline);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor
+            .find
+            .as_ref()
+            .expect("find")
+            .cursor()),
+        cursor_before,
+        "Left must be ignored while an uncommitted find composition is active"
+    );
+}
+
+#[gpui::test]
+fn find_geometry_cache_miss_round_trips_agree_before_repaint(cx: &mut TestAppContext) {
+    let long_query = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(4);
+
+    // 1. Empty -> scrolled before repaint: bounds_for_range and character_index_for_point
+    // must agree on the end index and must not overwrite painted placeholder state.
+    let (mut cx, editor) = editor_window(cx, "alpha");
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, &long_query, window, cx);
+            let dummy = Bounds::default();
+            let end_rect = editor
+                .bounds_for_range(long_query.len()..long_query.len(), dummy, window, cx)
+                .expect("end rect");
+            let idx = editor
+                .character_index_for_point(end_rect.center(), window, cx)
+                .expect("hit end");
+            assert!(
+                idx >= long_query.len().saturating_sub(1),
+                "empty-to-scrolled pre-paint hit returned {idx}, expected near {}",
+                long_query.len()
+            );
+            let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+            assert!(
+                geom.text.is_none(),
+                "cache miss must not persist unpainted text into find_geometry"
+            );
+        });
+    });
+
+    // 2. Scrolled -> short before repaint: bounds_for_range and character_index_for_point
+    // must agree on index 1 of "にほん" and must not pair it with old scroll_x.
+    redraw(&mut cx);
+    let scrolled_x = editor.read_with(&cx, |editor, _| {
+        editor.find_geometry.borrow()[FindField::Query.index()].scroll_x
+    });
+    assert!(scrolled_x > px(0.0));
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(
+                Some(0..long_query.len()),
+                "にほん",
+                Some(0..3),
+                window,
+                cx,
+            );
+            let dummy = Bounds::default();
+            let b1 = editor
+                .bounds_for_range(1..1, dummy, window, cx)
+                .expect("b1");
+            let idx = editor
+                .character_index_for_point(b1.center(), window, cx)
+                .expect("hit 1");
+            assert_eq!(
+                idx, 1,
+                "scrolled-to-short pre-paint hit must map to index 1, not end of text"
+            );
+            assert_eq!(
+                editor.find_geometry.borrow()[FindField::Query.index()]
+                    .text
+                    .as_deref(),
+                Some(long_query.as_str()),
+                "cache miss must leave painted geometry untouched"
+            );
+            // Cancelling the preedit resets empty find geometry and stale scroll_x.
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+
+    // 3. Cancelling a scrolled preedit in an initially empty field resets scroll_x to 0.
+    cx.dispatch_action(SelectAll);
+    cx.dispatch_action(Backspace);
+    redraw(&mut cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, &long_query, None, window, cx);
+            editor.find_geometry.borrow_mut()[FindField::Query.index()].scroll_x = px(120.0);
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+            let geom = &editor.find_geometry.borrow()[FindField::Query.index()];
+            assert_eq!(geom.scroll_x, px(0.0));
+            assert!(geom.text.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+fn inactive_find_bar_step_close_and_reading_handle_document_composition(cx: &mut TestAppContext) {
+    // A. FindNext while !find.editing commits live document preedit before landing on match.
+    let (mut cx, editor) = editor_window(cx, "alpha beta alpha");
+    cx.dispatch_action(Find);
+    cx.simulate_input("alpha");
+    redraw(&mut cx);
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(FindNext);
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.has_composition());
+        assert_eq!(editor.text(), "alpha beta alphanihon");
+    });
+    cx.simulate_input("X");
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "X beta alphanihon",
+        "typing after FindNext must replace the match instead of overwriting committed preedit"
+    );
+
+    // B. CloseFind while !find.editing leaves an active document composition undisturbed.
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "abc", Some(3..3), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(CloseFind);
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.is_finding());
+        assert!(editor.has_composition());
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "def", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "X beta alphanihondef"
+    );
+
+    // C. ToggleReading while !find.editing commits any live document composition before entering reading mode.
+    cx.dispatch_action(Find);
+    redraw(&mut cx);
+    let page_center = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds.expect("page bounds").center()
+    });
+    cx.simulate_click(page_center, gpui::Modifiers::default());
+    cx.dispatch_action(DocEnd);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "xyz", Some(3..3), window, cx);
+            assert!(editor.has_composition());
+        });
+    });
+    cx.dispatch_action(ToggleReading);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert!(!editor.is_finding());
+        assert!(!editor.has_composition());
+        assert!(editor.text().ends_with("xyz"));
+    });
+}
