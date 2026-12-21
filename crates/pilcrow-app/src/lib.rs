@@ -23,7 +23,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
     Focusable, Global, MouseMoveEvent, QuitMode, Render, Role, Subscription, Task, TitlebarOptions,
-    Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
+    Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, div, point, px, size, svg,
 };
 use pilcrow_commands::app_actions::*;
 use pilcrow_commands::keymap::{self, Platform};
@@ -53,6 +53,7 @@ mod ffi;
 pub mod file;
 #[cfg(feature = "goldens")]
 pub mod goldens;
+mod macos_a11y;
 mod overlays;
 pub mod prefs;
 pub mod registry;
@@ -68,6 +69,7 @@ struct Preferences {
     text_scale: f32,
     measure: prefs::Measure,
     contrast: prefs::Contrast,
+    spellcheck: bool,
 }
 
 impl Default for Preferences {
@@ -77,6 +79,7 @@ impl Default for Preferences {
             text_scale: 1.0,
             measure: prefs::Measure::Standard,
             contrast: prefs::Contrast::Standard,
+            spellcheck: true,
         }
     }
 }
@@ -210,6 +213,7 @@ fn set_prefs(cx: &mut App, next: Preferences) {
             text_scale: next.text_scale,
             measure: next.measure,
             contrast: next.contrast,
+            spellcheck: next.spellcheck,
         };
         let settings_path = app_data_root(cx).join("settings.json");
         PREFERENCES_DIRTY.store(true, Ordering::Relaxed);
@@ -1462,6 +1466,18 @@ impl NoteWindow {
         self.sync_tokens(window, cx);
     }
 
+    fn toggle_spellcheck(
+        &mut self,
+        _: &ToggleSpellcheck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = current_prefs(cx);
+        next.spellcheck = !next.spellcheck;
+        set_prefs(cx, next);
+        self.sync_tokens(window, cx);
+    }
+
     fn text_size_up(&mut self, _: &TextSizeUp, window: &mut Window, cx: &mut Context<Self>) {
         let next = prefs::text_scale_step(current_prefs(cx).text_scale, true);
         self.set_text_scale(next, window, cx);
@@ -1779,12 +1795,14 @@ impl NoteWindow {
     /// Resolve the page palette outside draw. Appearance observers and the
     /// preference setter call this; render only reads the result.
     fn sync_tokens(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let prefs_now = current_prefs(cx);
         let want = prefs::tokens(
             prefs::Prefs {
-                appearance: current_prefs(cx).appearance,
-                text_scale: current_prefs(cx).text_scale,
-                measure: current_prefs(cx).measure,
-                contrast: current_prefs(cx).contrast,
+                appearance: prefs_now.appearance,
+                text_scale: prefs_now.text_scale,
+                measure: prefs_now.measure,
+                contrast: prefs_now.contrast,
+                spellcheck: prefs_now.spellcheck,
             },
             window.appearance(),
         );
@@ -1794,11 +1812,13 @@ impl NoteWindow {
                 .update(cx, |editor, cx| editor.set_tokens(want, cx));
             cx.notify();
         }
-        let scale = current_prefs(cx).text_scale;
-        let measure = current_prefs(cx).measure.chars();
+        let scale = prefs_now.text_scale;
+        let measure = prefs_now.measure.chars();
+        let spellcheck = prefs_now.spellcheck;
         self.editor.update(cx, |editor, cx| {
             editor.set_scale(scale, cx);
             editor.set_measure(measure, cx);
+            editor.set_spellcheck_enabled(spellcheck, cx);
         });
     }
 }
@@ -1944,10 +1964,20 @@ impl Render for NoteWindow {
         let appearance = div()
             .id("appearance-toggle")
             .role(Role::Button)
+            .aria_label(format!("Appearance: {}", page_prefs.appearance.label()))
             .debug_selector(|| "appearance-toggle".into())
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(18.0))
             .text_color(self.tokens.dim)
-            .child(page_prefs.appearance.label())
+            .hover(|style| style.text_color(self.tokens.mid))
+            .child(
+                svg()
+                    .data(appearance_icon_svg(page_prefs.appearance))
+                    .size(px(13.0)),
+            )
             .on_click(cx.listener(Self::on_appearance_click));
 
         let right = div()
@@ -2063,6 +2093,7 @@ impl Render for NoteWindow {
             .on_action(cx.listener(Self::appearance_light))
             .on_action(cx.listener(Self::appearance_dark))
             .on_action(cx.listener(Self::toggle_high_contrast))
+            .on_action(cx.listener(Self::toggle_spellcheck))
             .on_action(cx.listener(Self::copy_html))
             .on_action(cx.listener(Self::export_html))
             .on_action(cx.listener(Self::open_recent_action))
@@ -3061,6 +3092,7 @@ fn open_note_window_framed(
                 text_scale: page.text_scale,
                 measure: page.measure,
                 contrast: page.contrast,
+                spellcheck: page.spellcheck,
             },
             window.appearance(),
         );
@@ -3080,14 +3112,17 @@ fn open_note_window_framed(
                 },
             )
         });
-        let scale = current_prefs(cx).text_scale;
-        let measure = current_prefs(cx).measure.chars();
+        let scale = page.text_scale;
+        let measure = page.measure.chars();
+        let spellcheck = page.spellcheck;
         note.update(cx, |note, cx| {
             note.editor.update(cx, |editor, cx| {
                 editor.set_scale(scale, cx);
                 editor.set_measure(measure, cx);
+                editor.set_spellcheck_enabled(spellcheck, cx);
             });
         });
+        macos_a11y::install_focus_forwarder();
         let handle = window.window_handle();
         let appearance_note = note.downgrade();
         let appearance_observer = window.observe_window_appearance(move |window, cx| {
@@ -3306,6 +3341,23 @@ fn recover_drafts(cx: &mut App) -> usize {
     count
 }
 
+fn appearance_icon_svg(appearance: prefs::Appearance) -> &'static [u8] {
+    match appearance {
+        // Half-filled circle: follows system appearance.
+        prefs::Appearance::Auto => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="black" stroke-width="1.4"/><path d="M8 2a6 6 0 0 0 0 12z" fill="black"/></svg>"#
+        }
+        // Sun: always light.
+        prefs::Appearance::Light => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" fill="none" stroke="black" stroke-width="1.4"/><g stroke="black" stroke-width="1.4" stroke-linecap="round"><line x1="8" y1="1.6" x2="8" y2="3.1"/><line x1="8" y1="12.9" x2="8" y2="14.4"/><line x1="1.6" y1="8" x2="3.1" y2="8"/><line x1="12.9" y1="8" x2="14.4" y2="8"/><line x1="3.5" y1="3.5" x2="4.6" y2="4.6"/><line x1="11.4" y1="11.4" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="11.4" y2="4.6"/><line x1="4.6" y1="11.4" x2="3.5" y2="12.5"/></g></svg>"#
+        }
+        // Crescent moon: always dark.
+        prefs::Appearance::Dark => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M13.2 10.3A5.6 5.6 0 0 1 5.7 2.8a5.8 5.8 0 1 0 7.5 7.5z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"#
+        }
+    }
+}
+
 pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
     let appearance = match current_prefs(cx).appearance {
         prefs::Appearance::Auto => MenuAppearance::Auto,
@@ -3325,6 +3377,7 @@ pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
         .with_appearance(appearance)
         .with_measure(measure)
         .with_high_contrast(current_prefs(cx).contrast == prefs::Contrast::High)
+        .with_spellcheck(current_prefs(cx).spellcheck)
         .with_focus(modes.focus)
         .with_typewriter(modes.typewriter)
         .with_reading(modes.reading)
@@ -3384,6 +3437,7 @@ pub fn install(cx: &mut App) {
         text_scale: loaded.text_scale.clamp(0.75, 1.75),
         measure: loaded.measure,
         contrast: loaded.contrast,
+        spellcheck: loaded.spellcheck,
     });
     sync_platform_appearance(cx, loaded.appearance);
     cx.set_global(RecentFiles(session::load(&root).recent));
@@ -3408,6 +3462,7 @@ pub fn install(cx: &mut App) {
                 text_scale: prefs.text_scale,
                 measure: prefs.measure,
                 contrast: prefs.contrast,
+                spellcheck: prefs.spellcheck,
             };
             if let Err(error) = prefs::save_to(&app_data_root(cx).join("settings.json"), saved) {
                 eprintln!("pilcrow: could not save settings: {error:#}");

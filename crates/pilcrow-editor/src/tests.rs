@@ -608,13 +608,15 @@ fn the_caret_sits_on_a_blank_line_and_a_click_lands_there(cx: &mut TestAppContex
     redraw(&mut cx);
     let (rect, expected_y, h, page_left) = editor.read_with(&cx, |editor, _| {
         let layout = editor.layout.as_ref().expect("layout");
-        let top = layout.block_top(1).expect("blank block placed");
+        let (x_offset, y, h) = editor
+            .empty_block_caret_band(layout, 1)
+            .expect("blank block placed");
         let bounds = editor.last_bounds.expect("bounds");
         (
             editor.caret_rect().expect("caret on blank line"),
-            bounds.top() + HEAD_PX + px(top) - px(editor.scroll),
-            style::line_height(style::look(editor.blocks[1])),
-            editor.page_left(bounds),
+            bounds.top() + HEAD_PX + px(y) - px(editor.scroll),
+            h,
+            editor.page_left(bounds) + px(x_offset),
         )
     });
     assert!((rect.origin.y / px(1.0) - expected_y / px(1.0)).abs() < 0.5);
@@ -629,6 +631,37 @@ fn the_caret_sits_on_a_blank_line_and_a_click_lands_there(cx: &mut TestAppContex
         editor.read_with(&cx, |editor, _| editor.caret()),
         4,
         "a click on the blank line did not land at its block start"
+    );
+
+    // A second blank line (paragraph break) sits at its own block top.
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.caret = 5;
+            editor.anchor = None;
+            editor.reveal_pending = true;
+            editor.reveal_caret();
+            cx.notify();
+        });
+    });
+    redraw(&mut cx);
+    let (rect, expected_y) = editor.read_with(&cx, |editor, _| {
+        let layout = editor.layout.as_ref().expect("layout");
+        let top = layout.block_top(2).expect("second blank block placed");
+        let bounds = editor.last_bounds.expect("bounds");
+        (
+            editor.caret_rect().expect("caret on second blank line"),
+            bounds.top() + HEAD_PX + px(top) - px(editor.scroll),
+        )
+    });
+    assert!((rect.origin.y / px(1.0) - expected_y / px(1.0)).abs() < 0.5);
+    cx.simulate_click(
+        point(rect.origin.x + px(8.0), rect.origin.y + px(5.0)),
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        5,
+        "a click on the second blank line did not land at its block start"
     );
 }
 
@@ -4703,5 +4736,230 @@ fn move_page_jumps_directly_and_updates_paint_hash_on_anchor(cx: &mut TestAppCon
     editor.read_with(&cx, |editor, _| {
         assert_eq!(editor.caret(), 0);
         assert_eq!(editor.anchor, None);
+    });
+}
+
+#[gpui::test]
+fn caret_does_not_jump_when_typing_after_return(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "hello");
+    cx.simulate_keystrokes("end enter");
+    redraw(&mut cx);
+    let on_blank = editor.read_with(&cx, |editor, _| {
+        editor.caret_rect().expect("caret on blank")
+    });
+    cx.simulate_input("a");
+    redraw(&mut cx);
+    let after_char = editor.read_with(&cx, |editor, _| editor.caret_rect().expect("caret after a"));
+    assert!(
+        (on_blank.origin.y / px(1.0) - after_char.origin.y / px(1.0)).abs() < 0.5,
+        "caret bounced vertically from {} to {} when typing first char after Return",
+        on_blank.origin.y / px(1.0),
+        after_char.origin.y / px(1.0),
+    );
+    assert!(
+        (on_blank.size.height / px(1.0) - after_char.size.height / px(1.0)).abs() < 0.5,
+        "caret height jumped from {} to {}",
+        on_blank.size.height / px(1.0),
+        after_char.size.height / px(1.0),
+    );
+
+    // Double Return starts a new paragraph after the blank break; typing must not bounce there either.
+    cx.simulate_keystrokes("enter enter");
+    redraw(&mut cx);
+    let on_new_para = editor.read_with(&cx, |editor, _| {
+        editor.caret_rect().expect("caret on new para")
+    });
+    cx.simulate_input("b");
+    redraw(&mut cx);
+    let after_b = editor.read_with(&cx, |editor, _| editor.caret_rect().expect("caret after b"));
+    assert!(
+        (on_new_para.origin.y / px(1.0) - after_b.origin.y / px(1.0)).abs() < 0.5,
+        "caret bounced vertically from {} to {} on new paragraph after double Return",
+        on_new_para.origin.y / px(1.0),
+        after_b.origin.y / px(1.0),
+    );
+}
+
+#[gpui::test]
+fn caret_does_not_jump_when_typing_after_return_in_quote(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "> hello");
+    cx.simulate_keystrokes("end enter");
+    redraw(&mut cx);
+    let on_blank = editor.read_with(&cx, |editor, _| {
+        editor.caret_rect().expect("caret on quote blank")
+    });
+    cx.simulate_input("a");
+    redraw(&mut cx);
+    let after_char = editor.read_with(&cx, |editor, _| {
+        editor.caret_rect().expect("caret after quote char")
+    });
+    assert!(
+        (on_blank.origin.y / px(1.0) - after_char.origin.y / px(1.0)).abs() < 0.5,
+        "quote caret bounced vertically from {} to {} when typing first char after Return",
+        on_blank.origin.y / px(1.0),
+        after_char.origin.y / px(1.0),
+    );
+}
+
+#[gpui::test]
+fn wheel_scroll_while_dragging_extends_selection(cx: &mut TestAppContext) {
+    let text = (0..80)
+        .map(|i| format!("paragraph {i:02} content"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (mut cx, editor) = editor_window(cx, &text);
+    redraw(&mut cx);
+    let (start_pt, anchor_expected) = editor.read_with(&cx, |editor, _| {
+        let bounds = editor.last_bounds.expect("bounds");
+        let mid_y = bounds.top() + HEAD_PX + (bounds.size.height - HEAD_PX) * 0.5;
+        let line = editor
+            .last_lines
+            .iter()
+            .find(|l| !l.rule && mid_y >= l.bounds.top() && mid_y <= l.bounds.bottom())
+            .expect("mid line");
+        let pt = point(line.bounds.left() + px(10.0), line.bounds.top() + px(5.0));
+        let off = editor.offset_for_point(pt).expect("start offset");
+        (pt, off)
+    });
+    cx.simulate_mouse_down(start_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(
+        point(start_pt.x + px(4.0), start_pt.y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let before_scroll = editor.read_with(&cx, |editor, _| (editor.scroll, editor.caret()));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: start_pt,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    redraw(&mut cx);
+    let (after_scroll, after_caret, selection) = editor.read_with(&cx, |editor, _| {
+        (editor.scroll, editor.caret(), editor.selection())
+    });
+    assert!(
+        after_scroll > before_scroll.0 + 100.0,
+        "scroll did not advance during drag: {} -> {}",
+        before_scroll.0,
+        after_scroll
+    );
+    assert!(
+        after_caret > before_scroll.1,
+        "selection did not extend when wheel-scrolling down during drag: {} -> {}",
+        before_scroll.1,
+        after_caret
+    );
+    assert!(
+        selection
+            .as_ref()
+            .is_some_and(|r| r.start == anchor_expected && r.end == after_caret),
+        "unexpected selection {selection:?}, anchor={anchor_expected}, caret={after_caret}"
+    );
+    cx.simulate_mouse_up(start_pt, MouseButton::Left, gpui::Modifiers::default());
+}
+
+#[gpui::test]
+fn dragging_past_viewport_edges_autoscrolls_and_extends_selection(cx: &mut TestAppContext) {
+    let text = (0..80)
+        .map(|i| format!("paragraph {i:02} content"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (mut cx, editor) = editor_window(cx, &text);
+    redraw(&mut cx);
+    let (start_pt, bounds) = editor.read_with(&cx, |editor, _| {
+        let bounds = editor.last_bounds.expect("bounds");
+        let line = &editor.last_lines[2];
+        (
+            point(line.bounds.left() + px(10.0), line.bounds.top() + px(5.0)),
+            bounds,
+        )
+    });
+    cx.simulate_mouse_down(start_pt, MouseButton::Left, gpui::Modifiers::default());
+    // Drag below the bottom edge.
+    let below = point(start_pt.x, bounds.bottom() + px(40.0));
+    cx.simulate_mouse_move(below, Some(MouseButton::Left), gpui::Modifiers::default());
+    let before = editor.read_with(&cx, |editor, _| (editor.scroll, editor.caret()));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    redraw(&mut cx);
+    let after_down = editor.read_with(&cx, |editor, _| (editor.scroll, editor.caret()));
+    assert!(
+        after_down.0 > before.0 + 20.0,
+        "drag below bottom did not autoscroll: {} -> {}",
+        before.0,
+        after_down.0
+    );
+    assert!(
+        after_down.1 > before.1,
+        "drag below bottom did not extend selection: {} -> {}",
+        before.1,
+        after_down.1
+    );
+
+    // Drag back above the top edge (starting from near the bottom).
+    cx.simulate_mouse_up(below, MouseButton::Left, gpui::Modifiers::default());
+    redraw(&mut cx);
+    let bottom_pt = editor.read_with(&cx, |editor, _| {
+        let line = editor
+            .last_lines
+            .iter()
+            .rev()
+            .find(|l| !l.rule && l.bounds.bottom() <= bounds.bottom())
+            .expect("bottom line");
+        point(line.bounds.left() + px(10.0), line.bounds.top() + px(5.0))
+    });
+    cx.simulate_mouse_down(bottom_pt, MouseButton::Left, gpui::Modifiers::default());
+    let above = point(bottom_pt.x, bounds.top() + HEAD_PX - px(40.0));
+    cx.simulate_mouse_move(above, Some(MouseButton::Left), gpui::Modifiers::default());
+    let before_up = editor.read_with(&cx, |editor, _| (editor.scroll, editor.caret()));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    redraw(&mut cx);
+    let after_up = editor.read_with(&cx, |editor, _| (editor.scroll, editor.caret()));
+    assert!(
+        after_up.0 < before_up.0 - 20.0,
+        "drag above top did not autoscroll upward: {} -> {}",
+        before_up.0,
+        after_up.0
+    );
+    assert!(
+        after_up.1 < before_up.1,
+        "drag above top did not extend selection upward: {} -> {}",
+        before_up.1,
+        after_up.1
+    );
+    cx.simulate_mouse_up(above, MouseButton::Left, gpui::Modifiers::default());
+}
+
+#[gpui::test]
+fn spellcheck_toggle_clears_and_cancels_marks(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "teh word");
+    assert!(editor.read_with(&cx, |editor, _| editor.spellcheck_enabled()));
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.spell.push(0..3);
+            editor.set_spellcheck_enabled(false, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert!(!editor.spellcheck_enabled());
+        assert!(editor.spell.is_empty());
+        assert!(editor.spell_task.is_none());
+    });
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.spell_pass_chunk(0, cx), None);
+        });
+    });
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_spellcheck_enabled(true, cx);
+        });
+    });
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.spellcheck_enabled());
+        assert!(editor.spell_task.is_some());
     });
 }

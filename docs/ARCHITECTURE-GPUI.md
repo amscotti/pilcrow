@@ -277,7 +277,7 @@ Details that matter:
 Pilcrow/                         (macOS) ~/Library/Application Support/Pilcrow
                                  (Linux) ~/.local/share/pilcrow
                                  (Windows) %APPDATA%\Pilcrow
-├── settings.json                appearance, text scale, measure
+├── settings.json                appearance, text scale, measure, contrast, spellcheck
 ├── session.json                 last windows: paths, caret, anchor, scroll, modes, frames
 ├── drafts/
 │   └── <draft-id>.md            atomic recovery copy for pathless notes
@@ -380,7 +380,11 @@ The page wrapper, not the custom paint element, owns the accessibility node:
 
 The accessibility tree is exercised by an opt-in real-window xa11y test. Linux
 CI runs it under X11/AT-SPI; macOS is best effort because the runner needs TCC
-permissions.
+permissions. On macOS, `pilcrow-app/src/macos_a11y.rs` also forwards
+`accessibilityFocusedUIElement` from `GPUIView` (the first responder) to its
+AccessKit-subclassed content view to work around `zed-industries/gpui#201`, so
+Speak Selection and other assistive clients resolve the focused `AXTextArea`
+and its selected text rather than `AXWindow`.
 
 ---
 
@@ -433,7 +437,8 @@ is per note.
 | `pilcrow-app/src/drafts.rs` | pathless note recovery |
 | `pilcrow-app/src/backups.rs` | rolling local version history |
 | `pilcrow-app/src/session.rs` | last session + recent files |
-| `pilcrow-app/src/prefs.rs` | appearance, text size, measure |
+| `pilcrow-app/src/prefs.rs` | appearance, text size, measure, contrast, spellcheck |
+| `pilcrow-app/src/macos_a11y.rs` | macOS `GPUIView` focus forwarding (`gpui#201`) |
 | `pilcrow-app/src/app_identity.rs` | macOS name, icon, About panel, standard app-menu roles |
 | `pilcrow-app/src/test_driver.rs` | feature-gated real-window driver |
 | `pilcrow-commands/src/*` | actions, keymaps, menus |

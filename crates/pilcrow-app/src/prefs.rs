@@ -115,6 +115,8 @@ pub struct Prefs {
     pub measure: Measure,
     #[serde(default)]
     pub contrast: Contrast,
+    #[serde(default = "default_spellcheck")]
+    pub spellcheck: bool,
 }
 
 impl Default for Prefs {
@@ -124,6 +126,7 @@ impl Default for Prefs {
             text_scale: default_text_scale(),
             measure: Measure::default(),
             contrast: Contrast::default(),
+            spellcheck: default_spellcheck(),
         }
     }
 }
@@ -132,6 +135,10 @@ pub const TEXT_SCALES: [f32; 5] = [0.875, 1.0, 1.125, 1.25, 1.375];
 
 fn default_text_scale() -> f32 {
     1.0
+}
+
+fn default_spellcheck() -> bool {
+    true
 }
 
 /// The next supported stop above/below `current`.
@@ -257,6 +264,7 @@ pub fn current_for_test(cx: &gpui::App) -> Prefs {
         text_scale: prefs.text_scale,
         measure: prefs.measure,
         contrast: prefs.contrast,
+        spellcheck: prefs.spellcheck,
     }
 }
 
@@ -364,9 +372,16 @@ mod tests {
             text_scale: 1.25,
             measure: Measure::Wide,
             contrast: Contrast::High,
+            spellcheck: false,
         };
         save_to(&path, prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
+
+        // Older settings files without `spellcheck` keep spellcheck enabled.
+        std::fs::write(&path, r#"{"appearance":"dark"}"#).expect("legacy");
+        let legacy = load_from(&path);
+        assert_eq!(legacy.appearance, Appearance::Dark);
+        assert!(legacy.spellcheck);
 
         std::fs::write(&path, b"not json").expect("corrupt");
         assert_eq!(load_from(&path), Prefs::default());
@@ -380,6 +395,7 @@ mod tests {
             text_scale: 1.0,
             measure: Measure::Standard,
             contrast: Contrast::Standard,
+            spellcheck: true,
         };
         assert_eq!(
             tokens(auto, gpui::WindowAppearance::Dark).paper,
@@ -394,6 +410,7 @@ mod tests {
             text_scale: 1.0,
             measure: Measure::Standard,
             contrast: Contrast::Standard,
+            spellcheck: true,
         };
         assert_eq!(
             tokens(light, gpui::WindowAppearance::Dark).paper,

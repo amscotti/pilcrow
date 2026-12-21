@@ -1192,6 +1192,83 @@ fn appearance_menu_checkmarks_follow_the_choice(cx: &mut TestAppContext) {
     assert!(!appearance_item_checked(&mut cx, "Light"));
 }
 
+fn edit_item_checked(cx: &mut TestAppContext, label: &str) -> bool {
+    cx.update(|cx| {
+        cx.get_menus()
+            .expect("menus")
+            .into_iter()
+            .find(|menu| menu.name == "Edit")
+            .and_then(|menu| {
+                menu.items.into_iter().find_map(|item| match item {
+                    gpui::MenuItem::Action { name, checked, .. } if name == label => Some(checked),
+                    _ => None,
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[gpui::test]
+fn spellcheck_toggle_updates_editor_prefs_and_menu_checkmark(cx: &mut TestAppContext) {
+    let window = open_window(cx, "teh word", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    assert!(edit_item_checked(&mut cx, "Check Spelling"));
+    assert!(cx.update(|_window, cx| prefs::current_for_test(cx).spellcheck));
+    assert!(note.read_with(&cx, |note, cx| note.editor().read(cx).spellcheck_enabled()));
+
+    cx.dispatch_action(ToggleSpellcheck);
+    assert!(!edit_item_checked(&mut cx, "Check Spelling"));
+    assert!(!cx.update(|_window, cx| prefs::current_for_test(cx).spellcheck));
+    assert!(!note.read_with(&cx, |note, cx| note.editor().read(cx).spellcheck_enabled()));
+
+    cx.dispatch_action(ToggleSpellcheck);
+    assert!(edit_item_checked(&mut cx, "Check Spelling"));
+    assert!(cx.update(|_window, cx| prefs::current_for_test(cx).spellcheck));
+    assert!(note.read_with(&cx, |note, cx| note.editor().read(cx).spellcheck_enabled()));
+}
+
+#[gpui::test]
+fn appearance_icon_toggle_cycles_and_has_distinct_svgs(cx: &mut TestAppContext) {
+    let auto_svg = appearance_icon_svg(prefs::Appearance::Auto);
+    let light_svg = appearance_icon_svg(prefs::Appearance::Light);
+    let dark_svg = appearance_icon_svg(prefs::Appearance::Dark);
+    assert_ne!(auto_svg, light_svg);
+    assert_ne!(light_svg, dark_svg);
+    assert_ne!(auto_svg, dark_svg);
+    for icon in [auto_svg, light_svg, dark_svg] {
+        assert!(icon.starts_with(b"<svg "));
+        assert!(icon.ends_with(b"</svg>"));
+    }
+
+    let window = open_window(cx, "hello", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let toggle = cx
+        .debug_bounds("appearance-toggle")
+        .expect("appearance icon toggle bounds");
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).appearance),
+        prefs::Appearance::Auto
+    );
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).appearance),
+        prefs::Appearance::Light
+    );
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).appearance),
+        prefs::Appearance::Dark
+    );
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).appearance),
+        prefs::Appearance::Auto
+    );
+}
+
 #[gpui::test]
 fn autosave_writes_after_the_typing_pause(cx: &mut TestAppContext) {
     let dir = TempDir::new();

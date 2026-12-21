@@ -152,4 +152,26 @@ mod tests {
         assert_eq!(rebuilt.value.as_ref(), "next");
         assert_eq!(rebuilt.focus_index, 4);
     }
+
+    #[test]
+    fn reversed_selection_preserves_anchor_and_focus_in_character_indices() {
+        let text = "Hello — 世界";
+        let start_byte = text.find('—').expect("em dash");
+        let end_byte = start_byte + '—'.len_utf8() + 1 + '世'.len_utf8();
+        let mut slot = None;
+        let snapshot = A11yCache::refresh(&mut slot, 1, text, start_byte, Some(end_byte));
+        assert_eq!(snapshot.focus_index, 6);
+        assert_eq!(snapshot.anchor_index, 9);
+        assert_eq!(
+            snapshot
+                .lengths
+                .iter()
+                .copied()
+                .map(usize::from)
+                .sum::<usize>(),
+            text.len()
+        );
+        assert_eq!(byte_for_character(text, snapshot.focus_index), start_byte);
+        assert_eq!(byte_for_character(text, snapshot.anchor_index), end_byte);
+    }
 }

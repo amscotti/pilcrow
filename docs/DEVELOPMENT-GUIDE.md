@@ -121,7 +121,8 @@ committing an updated baseline, like any other visual change.
 | quit capture, journal, and final write | `quit_snapshot` / `prepare_quit` / `finish_quit` in `pilcrow-app/src/lib.rs` |
 | backups | `pilcrow-app/src/backups.rs` |
 | recent files/session | `pilcrow-app/src/session.rs` |
-| appearance/text settings | `pilcrow-app/src/prefs.rs` |
+| appearance/text/spell settings | `pilcrow-app/src/prefs.rs` |
+| macOS AX focus forwarding | `pilcrow-app/src/macos_a11y.rs` |
 | app name/icon/About/menu roles | `pilcrow-app/src/app_identity.rs` |
 | actions, keymaps, menus | `pilcrow-commands/src/*` |
 | app tests | `pilcrow-app/src/tests.rs` |
