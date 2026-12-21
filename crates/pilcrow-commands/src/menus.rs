@@ -28,17 +28,33 @@ pub enum MenuFocus {
     Sentence,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MenuOptions {
     pub appearance: Option<MenuAppearance>,
     pub measure: Option<MenuMeasure>,
     pub high_contrast: bool,
+    pub spellcheck: bool,
     pub focus: Option<MenuFocus>,
     pub typewriter: bool,
     pub reading: bool,
     /// Label, path. Labels are prepared by the shell because they need the
     /// current file list; the action lives here so recent items stay typed.
     pub recent: Vec<(String, PathBuf)>,
+}
+
+impl Default for MenuOptions {
+    fn default() -> Self {
+        Self {
+            appearance: None,
+            measure: None,
+            high_contrast: false,
+            spellcheck: true,
+            focus: None,
+            typewriter: false,
+            reading: false,
+            recent: Vec::new(),
+        }
+    }
 }
 
 impl MenuOptions {
@@ -54,6 +70,11 @@ impl MenuOptions {
 
     pub fn with_high_contrast(mut self, high_contrast: bool) -> Self {
         self.high_contrast = high_contrast;
+        self
+    }
+
+    pub fn with_spellcheck(mut self, spellcheck: bool) -> Self {
+        self.spellcheck = spellcheck;
         self
     }
 
@@ -130,6 +151,8 @@ pub fn menus(options: &MenuOptions) -> [Menu; 6] {
             MenuItem::action("Find…", Find),
             MenuItem::action("Find Next", FindNext),
             MenuItem::action("Find Previous", FindPrevious),
+            MenuItem::separator(),
+            MenuItem::action("Check Spelling", ToggleSpellcheck).checked(options.spellcheck),
         ]),
         Menu::new("Format").items([
             MenuItem::action("Bold", FormatBold),

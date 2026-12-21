@@ -840,6 +840,7 @@ pub struct EditorView {
     spell: Vec<Range<usize>>,
     spell_revision: u64,
     spell_task: Option<Task<()>>,
+    spellcheck_enabled: bool,
     /// `(revision, caret, sentence)` so a still frame does not walk the block
     /// characters again on every paint.
     sentence_cache: SentenceCache,
@@ -851,6 +852,8 @@ pub struct EditorView {
     reveal_pending: bool,
     mouse_selecting: bool,
     mouse_down_offset: Option<usize>,
+    last_drag_position: Option<gpui::Point<Pixels>>,
+    drag_autoscroll_task: Option<Task<()>>,
     /// Registered lazily at the first drag: losing focus mid-drag ends the
     /// drag instead of leaving `mouse_selecting` stuck.
     blur_subscription: Option<Subscription>,
@@ -926,11 +929,14 @@ impl EditorView {
             spell: Vec::new(),
             spell_revision: 0,
             spell_task: None,
+            spellcheck_enabled: true,
             sentence_cache: RefCell::new(None),
             rewrap_block: None,
             reveal_pending: false,
             mouse_selecting: false,
             mouse_down_offset: None,
+            last_drag_position: None,
+            drag_autoscroll_task: None,
             blur_subscription: None,
             find: None,
             find_geometry: RefCell::new([
@@ -1862,6 +1868,9 @@ impl EditorView {
 
     fn toggle_reading(&mut self, _: &ToggleReading, window: &mut Window, cx: &mut Context<Self>) {
         let entering = !self.reading;
+        if entering {
+            self.end_drag(window);
+        }
         let display_blocks = self.cached_display_blocks();
         if entering {
             let doc_offset = if self.scroll <= 1.0 {
@@ -2333,7 +2342,32 @@ impl EditorView {
         self.stats_task = Some(task);
     }
 
+    pub fn spellcheck_enabled(&self) -> bool {
+        self.spellcheck_enabled
+    }
+
+    pub fn set_spellcheck_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.spellcheck_enabled == enabled {
+            return;
+        }
+        self.spellcheck_enabled = enabled;
+        self.spell_task = None;
+        if !enabled {
+            if !self.spell.is_empty() {
+                self.spell.clear();
+            }
+            cx.notify();
+            return;
+        }
+        self.spell_revision = u64::MAX;
+        self.schedule_spellcheck(cx);
+        cx.notify();
+    }
+
     fn schedule_spellcheck(&mut self, cx: &mut Context<Self>) {
+        if !self.spellcheck_enabled {
+            return;
+        }
         let revision = self.buffer.revision();
         if self.spell_task.is_some() && self.spell_revision == revision {
             return;
@@ -2374,6 +2408,9 @@ impl EditorView {
     /// when the pass reached the end of the text. A chunk starting at zero
     /// begins a fresh pass and clears the old marks.
     fn spell_pass_chunk(&mut self, from: usize, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.spellcheck_enabled {
+            return None;
+        }
         let revision = self.buffer.revision();
         let (end, ranges, done) = {
             let text = self.buffer.text();
@@ -2747,8 +2784,45 @@ impl EditorView {
         column
     }
 
-    /// The document y and height of the caret's line, or of the block's top
-    /// when the block has no glyph line (blank, rule, or the empty document).
+    /// Caret `(x_offset, doc_y, height)` for a block with no shaped glyph line.
+    ///
+    /// A blank line immediately after a paragraph or blockquote merges into
+    /// that block as soon as a character is typed on it, so the caret must sit
+    /// directly under the preceding line instead of below the block's trailing
+    /// gap.
+    pub(crate) fn empty_block_caret_band(
+        &self,
+        layout: &Layout,
+        block_index: usize,
+    ) -> Option<(f32, f32, f32)> {
+        let block = *self.blocks.get(block_index)?;
+        let top = layout.block_top(block_index)?;
+        if block.kind == BlockKind::Blank
+            && block_index > 0
+            && let Some(prev) = self.blocks.get(block_index - 1).copied()
+            && matches!(prev.kind, BlockKind::Paragraph | BlockKind::Quote)
+        {
+            let prev_look = style::look_scaled(prev, self.scale);
+            let lines = layout.lines();
+            let idx = lines.partition_point(|placed| (placed.block as usize) < block_index);
+            let prev_x = idx
+                .checked_sub(1)
+                .and_then(|i| lines.get(i))
+                .filter(|placed| placed.block as usize == block_index - 1 && !placed.rule)
+                .map_or(prev_look.indent, |placed| placed.x);
+            let y = (top - prev_look.gap).max(0.0);
+            let h = style::line_height(prev_look);
+            return Some((prev_x, y, h));
+        }
+        Some((
+            0.0,
+            top,
+            style::line_height(style::look_scaled(block, self.scale)),
+        ))
+    }
+
+    /// The document y and height of the caret's line, or of the block's caret
+    /// position when the block has no glyph line (blank, rule, or the empty document).
     fn caret_band(&self, layout: &Layout) -> Option<(f32, f32)> {
         let block_index = block_index_for_offset(&self.blocks, self.caret);
         let block = self.blocks.get(block_index)?;
@@ -2768,12 +2842,8 @@ impl EditorView {
             }
         }
         last.or_else(|| {
-            layout.block_top(block_index).map(|y| {
-                (
-                    y,
-                    style::line_height(style::look_scaled(*block, self.scale)),
-                )
-            })
+            self.empty_block_caret_band(layout, block_index)
+                .map(|(_, y, h)| (y, h))
         })
     }
 
@@ -3756,6 +3826,15 @@ impl EditorView {
         }
 
         let block_index = layout.block_at(y)?;
+        if let Some(next_blank) = self.blocks.get(block_index + 1).copied()
+            && next_blank.kind == BlockKind::Blank
+            && let Some(prev) = self.blocks.get(block_index).copied()
+            && matches!(prev.kind, BlockKind::Paragraph | BlockKind::Quote)
+            && let Some((_, blank_y, _)) = self.empty_block_caret_band(layout, block_index + 1)
+            && y >= blank_y
+        {
+            return Some(next_blank.start);
+        }
         let block = self.blocks.get(block_index).copied()?;
         let line = self
             .last_lines
@@ -4059,8 +4138,7 @@ impl EditorView {
             return;
         }
         let Some(offset) = self.hit_test_offset(event.position) else {
-            self.mouse_selecting = false;
-            self.mouse_down_offset = None;
+            self.end_drag(window);
             return;
         };
         if event.click_count == 1
@@ -4112,6 +4190,7 @@ impl EditorView {
         }
         self.mouse_selecting = true;
         self.mouse_down_offset = Some(self.anchor.unwrap_or(offset).min(self.buffer.len()));
+        self.last_drag_position = Some(event.position);
         self.ensure_blur_subscription(window, cx);
         self.desired_x = None;
         self.reveal_caret();
@@ -4130,6 +4209,8 @@ impl EditorView {
         if self.mouse_selecting {
             self.mouse_selecting = false;
             self.mouse_down_offset = None;
+            self.last_drag_position = None;
+            self.drag_autoscroll_task = None;
             ended = true;
         }
         if let Some(find) = self.find.as_mut()
@@ -4142,6 +4223,112 @@ impl EditorView {
         if ended {
             window.notify_text_selection_changed(&self.focus_handle);
         }
+    }
+
+    fn extend_drag_selection(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(offset) = self.offset_for_drag(position) else {
+            return false;
+        };
+        if self.anchor.is_none() {
+            self.anchor = self.mouse_down_offset;
+        }
+        if self.caret == offset {
+            return false;
+        }
+        self.caret = offset;
+        self.desired_x = None;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+        true
+    }
+
+    fn edge_scroll_velocity(position_y: f32, top: f32, bottom: f32) -> f32 {
+        const MIN_STEP: f32 = 4.0;
+        const MAX_STEP: f32 = 28.0;
+        if position_y < top {
+            -((top - position_y) * 0.25).clamp(MIN_STEP, MAX_STEP)
+        } else if position_y > bottom {
+            ((position_y - bottom) * 0.25).clamp(MIN_STEP, MAX_STEP)
+        } else {
+            0.0
+        }
+    }
+
+    fn update_drag_autoscroll(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let velocity = self.last_bounds.map_or(0.0, |bounds| {
+            Self::edge_scroll_velocity(
+                position.y / px(1.0),
+                (bounds.top() + HEAD_PX) / px(1.0),
+                bounds.bottom() / px(1.0),
+            )
+        });
+        if velocity == 0.0 {
+            self.drag_autoscroll_task = None;
+            return;
+        }
+        if self.drag_autoscroll_task.is_some() {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update_in(cx, |editor, window, cx| {
+                        if !editor.mouse_selecting {
+                            editor.drag_autoscroll_task = None;
+                            return false;
+                        }
+                        let (Some(pos), Some(bounds), Some(layout)) = (
+                            editor.last_drag_position,
+                            editor.last_bounds,
+                            editor.layout.as_ref(),
+                        ) else {
+                            editor.drag_autoscroll_task = None;
+                            return false;
+                        };
+                        let delta = Self::edge_scroll_velocity(
+                            pos.y / px(1.0),
+                            (bounds.top() + HEAD_PX) / px(1.0),
+                            bounds.bottom() / px(1.0),
+                        );
+                        if delta == 0.0 {
+                            editor.drag_autoscroll_task = None;
+                            return false;
+                        }
+                        let viewport = ((bounds.size.height - HEAD_PX) / px(1.0)).max(0.0);
+                        let total = editor.estimated_total.max(layout.total());
+                        let max_scroll = editor.max_scroll_for(total, viewport);
+                        let next_scroll = (editor.scroll + delta).clamp(0.0, max_scroll);
+                        if (next_scroll - editor.scroll).abs() < 0.01 {
+                            editor.drag_autoscroll_task = None;
+                            return false;
+                        }
+                        editor.scroll = next_scroll;
+                        editor.reveal_pending = false;
+                        if !editor.extend_drag_selection(pos, window, cx) {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.drag_autoscroll_task = Some(task);
     }
 
     fn on_mouse_move(
@@ -4183,20 +4370,13 @@ impl EditorView {
             self.end_drag(window);
             return;
         }
-        let Some(offset) = self.offset_for_drag(event.position) else {
-            return;
-        };
-        if self.anchor.is_none() {
-            self.anchor = self.mouse_down_offset;
+        self.last_drag_position = Some(event.position);
+        self.update_drag_autoscroll(event.position, window, cx);
+        if self.extend_drag_selection(event.position, window, cx)
+            && self.drag_autoscroll_task.is_none()
+        {
+            self.reveal_caret();
         }
-        if self.caret == offset {
-            return;
-        }
-        self.caret = offset;
-        self.desired_x = None;
-        self.reveal_caret();
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, _cx: &mut Context<Self>) {
@@ -4210,7 +4390,7 @@ impl EditorView {
         (total + overscroll - viewport).max(0.0)
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.reading {
             return;
         }
@@ -4227,6 +4407,11 @@ impl EditorView {
         self.scroll = (self.scroll - delta).clamp(0.0, max_scroll);
         // The wheel is an explicit request to leave the caret where it is.
         self.reveal_pending = false;
+        if self.mouse_selecting
+            && let Some(position) = self.last_drag_position
+        {
+            self.extend_drag_selection(position, window, cx);
+        }
         cx.notify();
     }
 
@@ -4326,15 +4511,17 @@ impl EditorView {
             ));
         }
 
-        // A blank line, a rule, or the empty document: the caret sits at the
-        // top of the block with the body's line height.
-        let y = layout.block_top(block_index)?;
+        // A blank line, a rule, or the empty document: place the caret where
+        // the next typed character will land.
+        let (x_offset, y, h) = self.empty_block_caret_band(layout, block_index)?;
         let top = bounds.top() + HEAD_PX + px(y) - px(scroll);
-        let h = style::line_height(style::look_scaled(block, self.scale));
         if top + px(h) <= bounds.top() + HEAD_PX || top >= bounds.bottom() {
             return None;
         }
-        Some(Bounds::new(point(page_left, top), size(CARET_WIDTH, px(h))))
+        Some(Bounds::new(
+            point(page_left + px(x_offset), top),
+            size(CARET_WIDTH, px(h)),
+        ))
     }
 
     pub fn caret_rect(&self) -> Option<Bounds<Pixels>> {

@@ -634,19 +634,17 @@ impl EntityInputHandler for EditorView {
         let Some(line) = line_geometry_for_offset(&self.blocks, &self.last_lines, range.start)
         else {
             // A blank line or rule has no shaped geometry; the candidate
-            // window still belongs at the block's top.
+            // window belongs where the caret sits.
             let layout = self.layout.as_ref()?;
             let bounds = self.last_bounds?;
             let block_index = block_index_for_offset(&self.blocks, range.start);
-            let block = self.blocks.get(block_index)?;
-            let y = layout.block_top(block_index)?;
+            let (x_offset, y, h) = self.empty_block_caret_band(layout, block_index)?;
             let top = bounds.top() + HEAD_PX + px(y) - px(self.scroll);
-            let h = style::line_height(style::look_scaled(*block, self.scale));
             if top + px(h) <= bounds.top() + HEAD_PX || top >= bounds.bottom() {
                 return None;
             }
             return Some(Bounds::new(
-                point(self.page_left(bounds), top),
+                point(self.page_left(bounds) + px(x_offset), top),
                 size(CARET_WIDTH, px(h)),
             ));
         };

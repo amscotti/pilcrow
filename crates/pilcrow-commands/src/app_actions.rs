@@ -21,6 +21,7 @@ actions!(
         AppearanceLight,
         AppearanceDark,
         ToggleHighContrast,
+        ToggleSpellcheck,
         CopyHtml,
         ExportHtml,
         NextNote,
