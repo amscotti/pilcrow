@@ -2,7 +2,7 @@
 
 **Status:** current
 
-**Updated:** 2026-11-08
+**Updated:** 2026-12-20
 
 **Scope:** the Rust/GPUI app in `crates/`.
 
@@ -182,8 +182,9 @@ flowchart LR
   per-line content hash answers "changed" without a scan; bytes are compared
   only to confirm "unchanged", so the comparison stays exact. Saved files keep
   the visible title/footer free of `— Edited` during quiet autosaved edits while
-  still publishing exact `set_window_edited(dirty)` to the platform window;
-  untitled notes, conflicts, errors, and recovered drafts surface `— Edited`.
+  still publishing exact `set_window_edited(dirty)` to the platform window on
+  macOS; untitled notes, conflicts, errors, and recovered drafts surface
+  `— Edited`.
 - Undo is app-owned. Each edit records a bounded diff, a group, and selection
   state; formatting and task toggles restore the expected selection on redo.
 - IME commit/cancel is one undo transaction; the preedit lives in the document
@@ -316,6 +317,7 @@ flowchart LR
 - Session restore stores paths and view state, never document text.
 - Missing files are skipped.
 - Duplicate session paths are deduped by canonical identity.
+- Window creation is async (`App::open_window` returns a `Task`); `registry::reserve_opening` holds a weak-token reservation while an open task is in flight so concurrent opens for the same canonical identity cannot race, and `StartupBlankPending` ensures a launch fallback window closes if an external open finishes before it resolves.
 - Missing session paths still leave draft recovery available.
 - Save As adopts a path and removes the corresponding draft.
 

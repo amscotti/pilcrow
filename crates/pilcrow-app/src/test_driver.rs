@@ -1137,13 +1137,7 @@ mod runtime_tests {
     fn type_key_status_and_caret_use_the_real_editor(cx: &mut TestAppContext) {
         cx.update(install_fonts);
         cx.update(install_keybindings);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |_window, cx| {
-                    cx.new(|cx| NoteWindow::new(cx, "hi", light(), None))
-                })
-            })
-            .expect("open note window");
+        let window = cx.add_window(|_window, cx| NoteWindow::new(cx, "hi", light(), None));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let note = window.root(&mut cx).expect("note root");
         let editor = note.read_with(&cx, |note, _| note.editor().clone());
@@ -1240,13 +1234,7 @@ mod runtime_tests {
         // about a view that has never been painted, not about repainting the
         // root.
         let note = cx.update(|cx| cx.new(|cx| NoteWindow::new(cx, "hello", light(), None)));
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |_window, cx| {
-                    cx.new(|cx| NoteWindow::new(cx, "", light(), None))
-                })
-            })
-            .expect("open note window");
+        let window = cx.add_window(|_window, cx| NoteWindow::new(cx, "", light(), None));
 
         let scroll = window
             .update(cx, |_root, window, cx| {

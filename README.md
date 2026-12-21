@@ -10,7 +10,7 @@ The application is the Rust workspace under `crates/`, built on GPUI.
 
 ## Quick start
 
-Requirements: Rust 1.98 (the repository pins it in `rust-toolchain.toml`) and,
+Requirements: Rust 1.100 (the repository pins it in `rust-toolchain.toml`) and,
 on Linux, the GPUI system libraries listed in `docs/DEVELOPMENT-GUIDE.md`.
 
 ```sh

@@ -43,6 +43,35 @@ impl Drop for TempDir {
     }
 }
 
+fn finish_open(
+    cx: &mut TestAppContext,
+    task: Task<Option<WindowHandle<NoteWindow>>>,
+) -> WindowHandle<NoteWindow> {
+    let slot = std::rc::Rc::new(Cell::new(None));
+    let slot_out = slot.clone();
+    cx.spawn(async move |_| {
+        slot_out.set(task.await);
+    })
+    .detach();
+    cx.run_until_parked();
+    slot.take().expect("open a Pilcrow note window")
+}
+
+fn finish_open_visual(
+    cx: &mut VisualTestContext,
+    task: Task<Option<WindowHandle<NoteWindow>>>,
+) -> WindowHandle<NoteWindow> {
+    let slot = std::rc::Rc::new(Cell::new(None));
+    let slot_out = slot.clone();
+    cx.cx
+        .spawn(async move |_| {
+            slot_out.set(task.await);
+        })
+        .detach();
+    cx.run_until_parked();
+    slot.take().expect("open a Pilcrow note window")
+}
+
 fn open_window(
     cx: &mut TestAppContext,
     text: &str,
@@ -52,10 +81,12 @@ fn open_window(
     let disk = path
         .as_deref()
         .and_then(|path| file::stamp(path).ok().flatten());
-    cx.update(|cx| {
+    let text = text.to_owned();
+    let task = cx.update(|cx| {
         install(cx);
         open_note_window(cx, text, path, identity, disk, None, None, false, None)
-    })
+    });
+    finish_open(cx, task)
 }
 
 #[gpui::test]
@@ -99,7 +130,7 @@ fn title_and_dirty_are_derived_from_the_path_and_revision(cx: &mut TestAppContex
     let titled = cx.update(|_window, cx| {
         open_note_window(
             cx,
-            "body text",
+            "body text".to_owned(),
             Some(path),
             None,
             None,
@@ -109,6 +140,7 @@ fn title_and_dirty_are_derived_from_the_path_and_revision(cx: &mut TestAppContex
             None,
         )
     });
+    let titled = finish_open_visual(&mut cx, titled);
     let titled = titled.root(&mut cx).expect("titled note root");
     assert_eq!(
         titled.read_with(&cx, |note, cx| note.title(cx)),
@@ -116,8 +148,10 @@ fn title_and_dirty_are_derived_from_the_path_and_revision(cx: &mut TestAppContex
         "a note with a path takes its filename stem"
     );
 
-    let untitled = cx
-        .update(|_window, cx| open_note_window(cx, "", None, None, None, None, None, false, None));
+    let untitled = cx.update(|_window, cx| {
+        open_note_window(cx, String::new(), None, None, None, None, None, false, None)
+    });
+    let untitled = finish_open_visual(&mut cx, untitled);
     let untitled = untitled.root(&mut cx).expect("untitled note root");
     assert_eq!(
         untitled.read_with(&cx, |note, cx| note.title(cx)),
@@ -486,8 +520,10 @@ fn save_as_refuses_a_path_already_open_in_another_window(cx: &mut TestAppContext
     let first = open_window(cx, "first note", Some(path.clone()), Some(identity));
     let mut cx = VisualTestContext::from_window(first.into(), cx);
 
-    let second = cx
-        .update(|_window, cx| open_note_window(cx, "", None, None, None, None, None, false, None));
+    let second = cx.update(|_window, cx| {
+        open_note_window(cx, String::new(), None, None, None, None, None, false, None)
+    });
+    let second = finish_open_visual(&mut cx, second);
     let second_handle: AnyWindowHandle = second.into();
     let second = second.root(&mut cx).expect("second note root");
     cx.cx.simulate_input(second_handle, "second note");
@@ -519,7 +555,8 @@ fn open_window_with_disk(
 ) -> WindowHandle<NoteWindow> {
     let identity = file::identity(path).expect("identity");
     let disk = file::stamp(path).expect("stat").expect("fixture exists");
-    cx.update(|cx| {
+    let text = text.to_owned();
+    let task = cx.update(|cx| {
         install(cx);
         open_note_window(
             cx,
@@ -532,7 +569,8 @@ fn open_window_with_disk(
             false,
             None,
         )
-    })
+    });
+    finish_open(cx, task)
 }
 
 #[gpui::test]
@@ -847,7 +885,7 @@ fn an_unreadable_path_stays_protected_after_an_unrelated_save_as(cx: &mut TestAp
         install(cx);
         open_note_window(
             cx,
-            "",
+            String::new(),
             None,
             None,
             None,
@@ -857,6 +895,7 @@ fn an_unreadable_path_stays_protected_after_an_unrelated_save_as(cx: &mut TestAp
             initial.error,
         )
     });
+    let window = finish_open(cx, window);
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let note = window.root(&mut cx).expect("note root");
 
@@ -1124,9 +1163,9 @@ fn appearance_item_checked(cx: &mut TestAppContext, label: &str) -> bool {
             .find(|menu| menu.name == "View")
             .and_then(|menu| {
                 menu.items.into_iter().find_map(|item| match item {
-                    gpui::OwnedMenuItem::Submenu(menu) if menu.name == "Appearance" => {
+                    gpui::MenuItem::Submenu(menu) if menu.name == "Appearance" => {
                         menu.items.into_iter().find_map(|item| match item {
-                            gpui::OwnedMenuItem::Action { name, checked, .. } if name == label => {
+                            gpui::MenuItem::Action { name, checked, .. } if name == label => {
                                 Some(checked)
                             }
                             _ => None,
@@ -1206,11 +1245,13 @@ fn open_window_in_root(
     root: &Path,
     text: &str,
 ) -> WindowHandle<NoteWindow> {
-    cx.update(|cx| {
+    let text = text.to_owned();
+    let task = cx.update(|cx| {
         cx.set_global(AppDataRoot(root.to_path_buf()));
         install(cx);
         open_note_window(cx, text, None, None, None, None, None, false, None)
-    })
+    });
+    finish_open(cx, task)
 }
 
 #[gpui::test]
@@ -1276,6 +1317,7 @@ fn startup_recovers_drafts_as_dirty_untitled_notes(cx: &mut TestAppContext) {
         install(cx);
         recover_drafts(cx);
     });
+    cx.run_until_parked();
     let windows = cx.read(|cx| cx.windows());
     assert_eq!(windows.len(), 1);
     let (text, dirty, recovered, draft_id) = windows[0]
@@ -1376,6 +1418,7 @@ fn session_restores_windows_and_view_state(cx: &mut TestAppContext) {
         install(cx);
         assert_eq!(restore_session(cx), 2);
     });
+    cx.run_until_parked();
     let windows = cx.read(|cx| cx.windows());
     assert_eq!(windows.len(), 2);
     let restored = windows[0]
@@ -1663,6 +1706,7 @@ fn dragging_into_the_status_row_keeps_selecting(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn the_window_publishes_its_document_path(cx: &mut TestAppContext) {
     let dir = TempDir::new();
@@ -1795,6 +1839,31 @@ fn the_registry_reserves_dedupes_and_releases_paths(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn the_registry_opening_reservation_dedupes_and_releases_on_drop(cx: &mut TestAppContext) {
+    let window: AnyWindowHandle = open_window(cx, "opening", None, None).into();
+    let identity = Path::new("/tmp/pilcrow-opening-test.md");
+    cx.update(|cx| {
+        let token = reserve_opening(cx, identity).expect("first opening reservation");
+        assert!(reserve_opening(cx, identity).is_none());
+        assert!(
+            registry::open_identities(cx)
+                .iter()
+                .any(|open| open == identity)
+        );
+        drop(token);
+        assert!(
+            !registry::open_identities(cx)
+                .iter()
+                .any(|open| open == identity)
+        );
+        let second = reserve_opening(cx, identity).expect("re-reserve after drop");
+        register_open(cx, identity.to_path_buf(), window);
+        drop(second);
+        assert_eq!(lookup_open(cx, identity), Some(window));
+    });
+}
+
 #[test]
 fn save_dialogs_never_default_to_the_filesystem_root() {
     let dir = TempDir::new();
@@ -1899,7 +1968,7 @@ fn discarding_a_recovered_draft_requires_confirmation(cx: &mut TestAppContext) {
         install(cx);
         open_note_window(
             cx,
-            "precious draft",
+            "precious draft".to_owned(),
             None,
             None,
             None,
@@ -1909,6 +1978,7 @@ fn discarding_a_recovered_draft_requires_confirmation(cx: &mut TestAppContext) {
             None,
         )
     });
+    let window = finish_open(cx, window);
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let note = window.root(&mut cx).expect("note root");
 
@@ -1954,6 +2024,7 @@ fn startup_recovers_quit_recovery_journals(cx: &mut TestAppContext) {
         install(cx);
         recover_drafts(cx);
     });
+    cx.run_until_parked();
     let windows = cx.read(|cx| cx.windows());
     assert_eq!(windows.len(), 1);
     let (text, recovered) = windows[0]
@@ -2040,14 +2111,14 @@ fn view_mode_menu_checkmarks_follow_focus_typewriter_and_reading(cx: &mut TestAp
             let mut reading_checked = false;
             for item in view_menu.items {
                 match item {
-                    gpui::OwnedMenuItem::Action { name, checked, .. } => match name.as_str() {
+                    gpui::MenuItem::Action { name, checked, .. } => match name.as_str() {
                         "Typewriter" => typewriter_checked = checked,
                         "Reading View" => reading_checked = checked,
                         _ => {}
                     },
-                    gpui::OwnedMenuItem::Submenu(submenu) if submenu.name == "Focus" => {
+                    gpui::MenuItem::Submenu(submenu) if submenu.name == "Focus" => {
                         for sub in submenu.items {
-                            if let gpui::OwnedMenuItem::Action { name, checked, .. } = sub {
+                            if let gpui::MenuItem::Action { name, checked, .. } = sub {
                                 match name.as_str() {
                                     "Focus Mode" => focus_checked = checked,
                                     "Sentence" => sentence_checked = checked,
@@ -2084,7 +2155,7 @@ fn error_banner_can_be_dismissed(cx: &mut TestAppContext) {
         install(cx);
         open_note_window(
             cx,
-            "",
+            String::new(),
             None,
             None,
             None,
@@ -2094,6 +2165,7 @@ fn error_banner_can_be_dismissed(cx: &mut TestAppContext) {
             Some("Could not open missing.md".to_owned()),
         )
     });
+    let window = finish_open(cx, window);
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let note = window.root(&mut cx).expect("root");
     assert!(note.read_with(&cx, |note, _| note.error().is_some()));
@@ -2207,6 +2279,7 @@ fn session_restores_sentence_focus_scope(cx: &mut TestAppContext) {
         install(cx);
         assert_eq!(restore_session(cx), 1);
     });
+    cx.run_until_parked();
     let restored = cx.read(|cx| cx.windows())[0];
     let scope = restored
         .read::<NoteWindow, _, _>(cx, |note, cx| note.read(cx).editor.read(cx).focus_scope())
@@ -2749,7 +2822,7 @@ fn finish_save_refuses_adoption_without_mutating_note_when_another_window_owns_i
     let untitled = cx.update(|cx| {
         open_note_window(
             cx,
-            "draft text",
+            "draft text".to_owned(),
             None,
             None,
             None,
@@ -2759,6 +2832,7 @@ fn finish_save_refuses_adoption_without_mutating_note_when_another_window_owns_i
             None,
         )
     });
+    let untitled = finish_open(cx, untitled);
     let mut cx = VisualTestContext::from_window(untitled.into(), cx);
     let note = untitled.root(&mut cx).expect("note root");
     let handle: AnyWindowHandle = untitled.into();
@@ -3330,4 +3404,337 @@ fn load_version_entries_counts_words_with_core_stats() {
         "expected {expected} words, got {:?}",
         entries[0].summary
     );
+}
+
+#[gpui::test]
+fn the_registry_reserve_open_refuses_an_opening_identity(cx: &mut TestAppContext) {
+    let window: AnyWindowHandle = open_window(cx, "save-as", None, None).into();
+    let identity = Path::new("/tmp/pilcrow-reserve-open-vs-opening.md");
+    cx.update(|cx| {
+        let token = reserve_opening(cx, identity).expect("opening reservation");
+        assert!(
+            !reserve_open(cx, identity, window),
+            "Save As must not reserve a path while another window is opening it"
+        );
+        assert_eq!(lookup_open(cx, identity), None);
+        drop(token);
+        assert!(
+            reserve_open(cx, identity, window),
+            "Save As must succeed once the opening reservation drops"
+        );
+    });
+}
+
+#[gpui::test]
+fn finish_save_refuses_adoption_of_an_opening_identity(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let target_path = dir.join("target.md");
+    let chosen_path = dir.join("chosen.md");
+    file::write_atomic(&target_path, b"opening note").expect("target");
+    file::write_atomic(&chosen_path, b"chosen").expect("chosen");
+    let target_id = file::identity(&target_path).expect("target id");
+    let chosen_id = file::identity(&chosen_path).expect("chosen id");
+    let disk = file::stamp(&chosen_path).expect("stamp").expect("exists");
+
+    let draft_id = drafts::new_id();
+    drafts::save_to(&data, &draft_id, "draft text").expect("draft");
+
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+    let untitled = cx.update(|cx| {
+        open_note_window(
+            cx,
+            "draft text".to_owned(),
+            None,
+            None,
+            None,
+            None,
+            Some(draft_id.clone()),
+            true,
+            None,
+        )
+    });
+    let untitled = finish_open(cx, untitled);
+    let mut cx = VisualTestContext::from_window(untitled.into(), cx);
+    let note = untitled.root(&mut cx).expect("note root");
+    let handle: AnyWindowHandle = untitled.into();
+    let opening_token = cx
+        .update(|_, cx| reserve_opening(cx, &target_id))
+        .expect("target opening token");
+    assert!(cx.update(|_, cx| reserve_open(cx, &chosen_id, handle)));
+
+    cx.update(|_, cx| {
+        note.update(cx, |note, cx| {
+            let generation = note
+                .save
+                .begin(chosen_path.clone(), Arc::from("draft text"), true);
+            note.finish_save(
+                SaveCompletion {
+                    path: chosen_path.clone(),
+                    identity: Some(chosen_id.clone()),
+                    handle: Some(handle),
+                    generation,
+                    snapshot: Arc::from("draft text"),
+                    from_conflict: false,
+                    autosave: false,
+                    result: Ok((disk, Some(target_id.clone()))),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let (path, identity, recovered, kept_draft, error) = cx.update(|_, cx| {
+        let n = note.read(cx);
+        (
+            n.path().map(Path::to_path_buf),
+            n.identity.clone(),
+            n.recovered,
+            n.draft_id.clone(),
+            n.error().map(str::to_owned),
+        )
+    });
+    assert!(path.is_none());
+    assert!(identity.is_none());
+    assert!(recovered);
+    assert_eq!(kept_draft.as_deref(), Some(draft_id.as_str()));
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("already open in another window")),
+        "expected already-open error, got {error:?}"
+    );
+    drop(opening_token);
+}
+
+#[gpui::test]
+fn export_html_refuses_an_opening_identity(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let source_path = dir.join("source.md");
+    let target_html = dir.join("opening.html");
+    file::write_atomic(&source_path, b"# Source").expect("source");
+    file::write_atomic(&target_html, b"opening content").expect("target");
+    let target_id = file::identity(&target_html).expect("target id");
+
+    let window = open_window_with_disk(cx, "# Source", &source_path);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let opening_token = cx
+        .update(|_, cx| reserve_opening(cx, &target_id))
+        .expect("opening token");
+
+    cx.dispatch_action(ExportHtml);
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(target_html.clone()));
+    cx.run_until_parked();
+
+    assert_eq!(
+        file::read(&target_html).expect("target intact").0,
+        "opening content",
+        "export must not overwrite a file that is currently opening"
+    );
+    let note = window.root(&mut cx).expect("root");
+    assert!(
+        note.read_with(&cx, |note, _| note.error.clone())
+            .is_some_and(|error| error.contains("Not exporting over the open note")),
+        "export must report the opening conflict"
+    );
+    drop(opening_token);
+}
+
+#[gpui::test]
+fn open_note_path_does_not_spin_while_identity_is_opening(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let path = dir.join("opening.md");
+    file::write_atomic(&path, b"in flight").expect("fixture");
+    let identity = file::identity(&path).expect("identity");
+
+    let token = cx
+        .update(|cx| reserve_opening(cx, &identity))
+        .expect("opening reservation");
+    cx.update(|cx| open_note_path(cx, path.clone()));
+    cx.run_until_parked();
+
+    assert!(
+        cx.read(|cx| cx.windows().is_empty()),
+        "duplicate open_note_path must not open a second window while reserved as opening"
+    );
+    drop(token);
+}
+
+#[gpui::test]
+fn recovered_drafts_cascade_window_positions(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let root = dir.join("data");
+    drafts::save_to(&root, &drafts::new_id(), "first draft").expect("first draft");
+    drafts::save_to(&root, &drafts::new_id(), "second draft").expect("second draft");
+
+    cx.update(|cx| {
+        cx.set_global(AppDataRoot(root.clone()));
+        install(cx);
+        let count = recover_drafts(cx);
+        assert_eq!(count, 2);
+    });
+    cx.run_until_parked();
+
+    let origins: Vec<(f32, f32)> = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let bounds = window.window_bounds().get_bounds();
+                        (f32::from(bounds.origin.x), f32::from(bounds.origin.y))
+                    })
+                    .ok()
+            })
+            .collect()
+    });
+    assert_eq!(origins.len(), 2);
+    assert_ne!(
+        origins[0], origins[1],
+        "multiple recovered drafts should cascade instead of stacking at {origins:?}"
+    );
+    assert_eq!(origins[1].0 - origins[0].0, 24.0);
+    assert_eq!(origins[1].1 - origins[0].1, 24.0);
+}
+
+#[gpui::test]
+fn restore_session_skips_identities_that_are_opening(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let root = dir.join("data");
+    let path = dir.join("opening.md");
+    file::write_atomic(&path, b"opening words").expect("fixture");
+    let identity = file::identity(&path).expect("identity");
+    session::save(
+        &root,
+        &session::Session {
+            windows: vec![session::SavedWindow {
+                path: path.clone(),
+                ..session::SavedWindow::default()
+            }],
+            recent: Vec::new(),
+        },
+    )
+    .expect("save session");
+
+    let token = cx
+        .update(|cx| reserve_opening(cx, &identity))
+        .expect("opening reservation");
+    let opened = cx.update(|cx| {
+        cx.set_global(AppDataRoot(root.clone()));
+        restore_session(cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        opened, 0,
+        "restore_session must not count an identity that is already opening"
+    );
+    assert!(cx.read(|cx| cx.windows().is_empty()));
+    drop(token);
+}
+
+#[gpui::test]
+fn startup_blank_pending_closes_blank_window_when_dismissed_before_resolution(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let path = dir.join("external.md");
+    file::write_atomic(&path, b"external note").expect("fixture");
+
+    cx.update(|cx| {
+        cx.set_global(AppDataRoot(data.clone()));
+        let empty = InitialNote {
+            text: String::new(),
+            path: None,
+            identity: None,
+            disk: None,
+            failed_path: None,
+            error: None,
+        };
+        open_startup_windows(cx, empty, false, false);
+        assert!(
+            cx.try_global::<StartupBlankPending>()
+                .is_some_and(|pending| pending.0),
+            "blank fallback should mark StartupBlankPending while opening"
+        );
+        // External open dismisses the blank before the blank window task resolves.
+        open_note_path(cx, path.clone());
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.read(|cx| cx
+            .try_global::<StartupBlankPending>()
+            .is_some_and(|pending| !pending.0)),
+        "StartupBlankPending must clear after resolution"
+    );
+    let windows = cx.read(|cx| cx.windows());
+    assert_eq!(
+        windows.len(),
+        1,
+        "startup blank must close once it resolves after an external open dismissed it"
+    );
+    let text = windows[0]
+        .read::<NoteWindow, _, _>(cx, |note, cx| {
+            note.read(cx).editor.read(cx).text().to_owned()
+        })
+        .expect("read external note");
+    assert_eq!(text, "external note");
+}
+
+#[gpui::test]
+fn should_open_on_reopen_waits_for_pending_opens(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        assert!(should_open_on_reopen(cx));
+        let token = begin_pending_open(cx);
+        assert!(has_pending_opens(cx));
+        assert!(
+            !should_open_on_reopen(cx),
+            "on_reopen must not spawn a blank window while an async open is in flight"
+        );
+        drop(token);
+        assert!(!has_pending_opens(cx));
+        assert!(should_open_on_reopen(cx));
+    });
+}
+
+#[gpui::test]
+fn launch_note_opens_before_recovered_drafts(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let launch_path = dir.join("launch.md");
+    file::write_atomic(&launch_path, b"launch content").expect("launch note");
+    let launch_identity = file::identity(&launch_path).expect("launch id");
+    let (launch_text, launch_disk) = file::read(&launch_path).expect("read launch note");
+    drafts::save_to(&data, &drafts::new_id(), "leftover draft").expect("draft");
+
+    cx.update(|cx| {
+        cx.set_global(AppDataRoot(data.clone()));
+        let launch_note = InitialNote {
+            text: launch_text,
+            path: Some(launch_path.clone()),
+            identity: Some(launch_identity),
+            disk: Some(launch_disk),
+            failed_path: None,
+            error: None,
+        };
+        open_startup_windows(cx, launch_note, true, false);
+    });
+    cx.run_until_parked();
+
+    let texts: Vec<String> = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| {
+                handle.downcast::<NoteWindow>().and_then(|note_window| {
+                    note_window
+                        .read_with(cx, |note, cx| note.editor.read(cx).text().to_owned())
+                        .ok()
+                })
+            })
+            .collect()
+    });
+    assert_eq!(texts, vec!["launch content", "leftover draft"]);
 }

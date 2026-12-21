@@ -17,8 +17,8 @@ repository = "https://github.com/amscotti/pilcrow"
 
 [workspace.dependencies]
 # Pin a known GPUI snapshot. See docs/GPUI-VERSION.md before changing.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "db43f05e398036f08e544c03cbc068216c7a0aaa" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "db43f05e398036f08e544c03cbc068216c7a0aaa" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "a923622dad256b17ee2b95f64d7d847f510754cd" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "a923622dad256b17ee2b95f64d7d847f510754cd" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

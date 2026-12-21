@@ -180,9 +180,16 @@ mod imp {
         cx.run_until_parked();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        let actual = cx
+        let screenshot = cx
             .capture_screenshot(window.into())
             .context("capture screenshot")?;
+        let shot_size = screenshot.size();
+        let actual = RgbaImage::from_raw_bgra(
+            shot_size.width.into(),
+            shot_size.height.into(),
+            screenshot.into_bytes(),
+        )
+        .context("convert screenshot from BGRA to RGBA")?;
         cx.update_window(window.into(), |_editor, window, _cx| {
             window.remove_window();
         })
