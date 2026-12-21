@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, App, Global};
@@ -13,6 +14,7 @@ use gpui::{AnyWindowHandle, App, Global};
 struct OpenNotes {
     notes: HashMap<PathBuf, AnyWindowHandle>,
     reserved: HashMap<PathBuf, AnyWindowHandle>,
+    opening: HashMap<PathBuf, Weak<()>>,
 }
 
 impl Global for OpenNotes {}
@@ -28,8 +30,35 @@ pub(crate) fn register_open(cx: &mut App, identity: PathBuf, handle: AnyWindowHa
     cx.update_global::<OpenNotes, _>(|registry, _| {
         registry.notes.retain(|_, existing| *existing != handle);
         registry.reserved.remove(&identity);
+        registry.opening.remove(&identity);
         registry.notes.insert(identity, handle);
     });
+}
+
+/// Reserve a canonical identity while an async `App::open_window` task is in
+/// flight so concurrent opens cannot create duplicate windows. The reservation
+/// clears automatically when the returned token is dropped.
+pub(crate) fn reserve_opening(cx: &mut App, identity: &Path) -> Option<Arc<()>> {
+    ensure_registry(cx);
+    let live = cx.windows();
+    cx.update_global::<OpenNotes, _>(|registry, _| {
+        registry.notes.retain(|_, existing| live.contains(existing));
+        registry
+            .reserved
+            .retain(|_, existing| live.contains(existing));
+        registry.opening.retain(|_, token| token.strong_count() > 0);
+        if registry.notes.contains_key(identity)
+            || registry.reserved.contains_key(identity)
+            || registry.opening.contains_key(identity)
+        {
+            return None;
+        }
+        let token = Arc::new(());
+        registry
+            .opening
+            .insert(identity.to_path_buf(), Arc::downgrade(&token));
+        Some(token)
+    })
 }
 
 /// Claim a path for Save As before its write starts. `true` when this window
@@ -71,6 +100,13 @@ pub(crate) fn open_identities(cx: &App) -> Vec<PathBuf> {
                 .notes
                 .keys()
                 .chain(registry.reserved.keys())
+                .chain(
+                    registry
+                        .opening
+                        .iter()
+                        .filter(|(_, token)| token.strong_count() > 0)
+                        .map(|(identity, _)| identity),
+                )
                 .cloned()
                 .collect()
         })

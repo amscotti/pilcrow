@@ -36,13 +36,7 @@ fn doc_end_chord() -> &'static str {
 fn editor_window(cx: &mut TestAppContext, text: &str) -> (VisualTestContext, Entity<EditorView>) {
     cx.update(install_fonts);
     cx.update(install_keybindings);
-    let window = cx
-        .update(|cx| {
-            cx.open_window(Default::default(), |_window, cx| {
-                cx.new(|cx| EditorView::new_light(cx, text))
-            })
-        })
-        .expect("open editor window");
+    let window = cx.add_window(|_window, cx| EditorView::new_light(cx, text));
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let editor = window.root(&mut cx).expect("editor root");
     let focus_handle = editor.read_with(&cx, |editor, _| editor.focus_handle.clone());
@@ -3199,18 +3193,9 @@ fn tab_and_shift_tab_indent_and_outdent_list_items(cx: &mut TestAppContext) {
 fn narrow_window_clamps_column_width_and_wide_keeps_desired(cx: &mut TestAppContext) {
     cx.update(install_fonts);
     cx.update(install_keybindings);
-    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(480.0), px(640.0)));
-    let window = cx
-        .update(|cx| {
-            cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_window, cx| cx.new(|cx| EditorView::new_light(cx, "hello world")),
-            )
-        })
-        .expect("open narrow editor window");
+    let window = cx.open_window(size(px(480.0), px(640.0)), |_window, cx| {
+        EditorView::new_light(cx, "hello world")
+    });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let editor = window.root(&mut cx).expect("editor root");
     redraw(&mut cx);

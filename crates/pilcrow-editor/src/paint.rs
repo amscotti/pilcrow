@@ -56,14 +56,6 @@ struct FindFieldElement {
     placeholder: &'static str,
 }
 
-impl IntoElement for FindFieldElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 struct FindFieldPrepaint {
     shaped: ShapedLine,
     scroll_x: Pixels,
@@ -691,14 +683,6 @@ impl Render for EditorView {
 
 struct ProseElement {
     editor: Entity<EditorView>,
-}
-
-impl IntoElement for ProseElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for ProseElement {

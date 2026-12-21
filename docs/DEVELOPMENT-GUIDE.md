@@ -2,7 +2,7 @@
 
 **Status:** current
 
-**Updated:** 2026-11-08
+**Updated:** 2026-12-20
 
 **Audience:** anyone changing the Rust/GPUI app
 
@@ -16,7 +16,7 @@ The testing contract is `docs/TESTING.md`.
 
 ## 1. Prerequisites
 
-- Rust **1.98.0**; `rust-toolchain.toml` installs it through rustup.
+- Rust **1.100.0**; `rust-toolchain.toml` installs it through rustup.
 - macOS: Xcode Command Line Tools.
 - Linux: the GPUI build dependencies from the CI workflow:
 

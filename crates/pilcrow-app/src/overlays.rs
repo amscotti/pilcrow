@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    Action, AnyElement, App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    MouseDownEvent, OwnedMenu, OwnedMenuItem, Role, SharedString, Window, div, px,
+    Action, AnyElement, App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, Menu,
+    MenuItem, MouseDownEvent, Role, SharedString, Window, div, px,
 };
 use pilcrow_commands::app_actions::ToggleCommandPalette;
 use pilcrow_commands::menus;
@@ -122,7 +122,7 @@ fn format_shortcut(bindings: &[KeyBinding]) -> String {
     out
 }
 
-fn collect_menu_items(menu: &OwnedMenu, prefix: &str, window: &Window, out: &mut Vec<PaletteItem>) {
+fn collect_menu_items(menu: &Menu, prefix: &str, window: &Window, out: &mut Vec<PaletteItem>) {
     let category = if prefix.is_empty() {
         menu.name.to_string()
     } else {
@@ -130,7 +130,7 @@ fn collect_menu_items(menu: &OwnedMenu, prefix: &str, window: &Window, out: &mut
     };
     for item in &menu.items {
         match item {
-            OwnedMenuItem::Action {
+            MenuItem::Action {
                 name,
                 action,
                 checked,
@@ -143,13 +143,13 @@ fn collect_menu_items(menu: &OwnedMenu, prefix: &str, window: &Window, out: &mut
                 let shortcut = format_shortcut(&window.bindings_for_action(action.as_ref()));
                 out.push(PaletteItem {
                     category: category.clone(),
-                    label: name.clone(),
+                    label: name.to_string(),
                     shortcut,
                     checked: *checked,
                     action: action.boxed_clone(),
                 });
             }
-            OwnedMenuItem::Submenu(submenu) if !submenu.disabled => {
+            MenuItem::Submenu(submenu) if !submenu.disabled => {
                 collect_menu_items(submenu, &category, window, out);
             }
             _ => {}
@@ -158,14 +158,11 @@ fn collect_menu_items(menu: &OwnedMenu, prefix: &str, window: &Window, out: &mut
 }
 
 pub(crate) fn build_palette_items(window: &Window, cx: &App) -> Vec<PaletteItem> {
-    let owned_menus = cx.get_menus().unwrap_or_else(|| {
-        menus::menus(&menu_options_for(cx))
-            .into_iter()
-            .map(gpui::Menu::owned)
-            .collect()
-    });
+    let menus = cx
+        .get_menus()
+        .unwrap_or_else(|| menus::menus(&menu_options_for(cx)).to_vec());
     let mut items = Vec::new();
-    for menu in &owned_menus {
+    for menu in &menus {
         if !menu.disabled {
             collect_menu_items(menu, "", window, &mut items);
         }

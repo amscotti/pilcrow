@@ -35,6 +35,7 @@ use pilcrow_ui::theme::Tokens;
 use file::DiskState;
 use registry::{
     ensure_registry, forget_window, lookup_open, register_open, release_reservation, reserve_open,
+    reserve_opening,
 };
 use save::{ActiveSave, SaveFailure, SaveGuard, SaveRequest, SaveState};
 
@@ -98,6 +99,13 @@ impl Global for RecentFiles {}
 struct StartupBlank(Option<WindowHandle<NoteWindow>>);
 
 impl Global for StartupBlank {}
+
+/// Tracks whether the launch fallback window's async `open_window` task is
+/// still in flight, so an external open that completes first can dismiss it.
+#[derive(Default)]
+struct StartupBlankPending(bool);
+
+impl Global for StartupBlankPending {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ActiveEditorModes {
@@ -267,7 +275,9 @@ pub struct NoteWindow {
     title_cache: Cell<Option<(u64, String)>>,
     error: Option<String>,
     last_title: String,
+    #[cfg(target_os = "macos")]
     last_edited: Option<bool>,
+    #[cfg(target_os = "macos")]
     last_document_path: Option<Option<PathBuf>>,
     /// Set after a save found that the file changed underneath the window.
     /// The next explicit save is allowed to replace exactly `conflict_disk`,
@@ -403,7 +413,9 @@ impl NoteWindow {
             title_cache: Cell::new(None),
             error: file.error,
             last_title: String::new(),
+            #[cfg(target_os = "macos")]
             last_edited: None,
+            #[cfg(target_os = "macos")]
             last_document_path: None,
             conflict: false,
             conflict_disk: None,
@@ -574,7 +586,19 @@ impl NoteWindow {
             f.y += 24.0;
             (f, false)
         });
-        open_note_window_framed(cx, "", None, None, None, None, None, false, None, cascade);
+        open_note_window_framed(
+            cx,
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            cascade,
+        )
+        .detach();
     }
 
     fn open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1756,7 +1780,6 @@ impl Render for NoteWindow {
             self.conflict_revision = None;
         }
         let title = self.title(cx);
-        let dirty = self.is_dirty(cx);
         let show_edited = self.shows_edited_badge(cx);
         let desired = if show_edited {
             format!("{title} — Edited")
@@ -1775,13 +1798,17 @@ impl Render for NoteWindow {
             window.set_window_title(&desired);
             self.last_title = desired;
         }
-        if self.last_edited != Some(dirty) {
-            window.set_window_edited(dirty);
-            self.last_edited = Some(dirty);
-        }
-        if self.last_document_path.as_ref() != Some(&self.path) {
-            window.set_document_path(self.path.as_deref());
-            self.last_document_path = Some(self.path.clone());
+        #[cfg(target_os = "macos")]
+        {
+            let dirty = self.is_dirty(cx);
+            if self.last_edited != Some(dirty) {
+                window.set_window_edited(dirty);
+                self.last_edited = Some(dirty);
+            }
+            if self.last_document_path.as_ref() != Some(&self.path) {
+                window.set_document_path(self.path.as_deref());
+                self.last_document_path = Some(self.path.clone());
+            }
         }
 
         let mut left = div().flex().items_center().gap_2().min_w(px(0.0)).child(
@@ -2658,9 +2685,9 @@ fn restore_session(cx: &mut App) -> usize {
         }
         seen.push(key);
         let path = saved.path.clone();
-        let handle = open_note_window_framed(
+        let task = open_note_window_framed(
             cx,
-            &text,
+            text,
             Some(path),
             identity,
             Some(disk),
@@ -2677,23 +2704,32 @@ fn restore_session(cx: &mut App) -> usize {
         let focus = saved.focus;
         let focus_sentence = saved.focus_sentence;
         let typewriter = saved.typewriter;
-        handle
-            .update(cx, |note, _, cx| {
-                note.editor.update(cx, |editor, cx| {
-                    editor
-                        .restore_view_state(caret, anchor, scroll, reading, focus, typewriter, cx);
-                    editor.restore_focus_scope(
-                        if focus_sentence {
-                            FocusScope::Sentence
-                        } else {
-                            FocusScope::Paragraph
-                        },
-                        cx,
-                    );
-                });
-                note.sync_active_modes(cx);
-            })
-            .ok();
+        cx.spawn(async move |cx| {
+            let Some(handle) = task.await else {
+                return;
+            };
+            cx.update(|cx| {
+                handle
+                    .update(cx, |note, _, cx| {
+                        note.editor.update(cx, |editor, cx| {
+                            editor.restore_view_state(
+                                caret, anchor, scroll, reading, focus, typewriter, cx,
+                            );
+                            editor.restore_focus_scope(
+                                if focus_sentence {
+                                    FocusScope::Sentence
+                                } else {
+                                    FocusScope::Paragraph
+                                },
+                                cx,
+                            );
+                        });
+                        note.sync_active_modes(cx);
+                    })
+                    .ok();
+            });
+        })
+        .detach();
         opened += 1;
     }
     opened
@@ -2725,24 +2761,24 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
             })
             .await;
         let (identity, read_outcome) = outcome;
-        let retry_open = cx.update(move |cx| {
+        let next = cx.update(move |cx| {
             if let Some(identity) = identity.as_ref()
                 && let Some(existing) = lookup_open(cx, identity)
                 && focus_note(cx, existing)
             {
                 close_startup_untitled_if_pristine(cx);
-                return None;
+                return (None, None);
             }
             let Some((existed, read)) = read_outcome else {
                 // Window closed between the identity snapshot and UI update;
                 // read the file now.
-                return Some(path);
+                return (Some(path), None);
             };
             match read {
                 Ok((text, disk)) => {
-                    open_note_window(
+                    let task = open_note_window(
                         cx,
-                        &text,
+                        text,
                         Some(path),
                         identity,
                         Some(disk),
@@ -2751,12 +2787,12 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
                         false,
                         None,
                     );
-                    close_startup_untitled_if_pristine(cx);
+                    (None, Some(task))
                 }
                 Err(error) => {
                     open_note_window(
                         cx,
-                        "",
+                        String::new(),
                         None,
                         None,
                         None,
@@ -2764,11 +2800,18 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
                         None,
                         false,
                         Some(format!("Could not open {}: {error}", path.display())),
-                    );
+                    )
+                    .detach();
+                    (None, None)
                 }
             }
-            None
         });
+        let (retry_open, open_task) = next;
+        if let Some(task) = open_task
+            && task.await.is_some()
+        {
+            cx.update(close_startup_untitled_if_pristine);
+        }
         if let Some(path) = retry_open {
             cx.update(|cx| open_note_path(cx, path));
         }
@@ -2898,7 +2941,7 @@ fn initial_note_from(path: Option<PathBuf>) -> InitialNote {
 #[allow(clippy::too_many_arguments)]
 fn open_note_window(
     cx: &mut App,
-    text: &str,
+    text: String,
     path: Option<PathBuf>,
     identity: Option<PathBuf>,
     disk: Option<DiskState>,
@@ -2906,7 +2949,7 @@ fn open_note_window(
     draft_id: Option<String>,
     recovered: bool,
     error: Option<String>,
-) -> WindowHandle<NoteWindow> {
+) -> Task<Option<WindowHandle<NoteWindow>>> {
     let cascade = cx
         .active_window()
         .or_else(|| cx.windows().last().copied())
@@ -2938,7 +2981,7 @@ fn open_note_window(
 #[allow(clippy::too_many_arguments)]
 fn open_note_window_framed(
     cx: &mut App,
-    text: &str,
+    text: String,
     path: Option<PathBuf>,
     identity: Option<PathBuf>,
     disk: Option<DiskState>,
@@ -2947,8 +2990,15 @@ fn open_note_window_framed(
     recovered: bool,
     error: Option<String>,
     frame: Option<(session::SavedFrame, bool)>,
-) -> WindowHandle<NoteWindow> {
-    let title = note_title(text, path.as_deref());
+) -> Task<Option<WindowHandle<NoteWindow>>> {
+    let opening_token = match identity.as_deref() {
+        Some(id) => match reserve_opening(cx, id) {
+            Some(token) => Some(token),
+            None => return Task::ready(None),
+        },
+        None => None,
+    };
+    let title = note_title(&text, path.as_deref());
     let draft_id = if path.is_none() && draft_id.is_none() {
         Some(drafts::new_id())
     } else {
@@ -2962,93 +3012,104 @@ fn open_note_window_framed(
     let driver_note = std::rc::Rc::new(std::cell::RefCell::new(None::<Entity<NoteWindow>>));
     #[cfg(feature = "test-driver")]
     let driver_note_in_window = driver_note.clone();
-    let window = cx
-        .open_window(window_options_for(cx, &title, frame), |window, cx| {
-            let page = current_prefs(cx);
-            let tokens = prefs::tokens(
-                prefs::Prefs {
-                    appearance: page.appearance,
-                    text_scale: page.text_scale,
-                    measure: page.measure,
-                    contrast: page.contrast,
+    let open_task = cx.open_window(window_options_for(cx, &title, frame), move |window, cx| {
+        let page = current_prefs(cx);
+        let tokens = prefs::tokens(
+            prefs::Prefs {
+                appearance: page.appearance,
+                text_scale: page.text_scale,
+                measure: page.measure,
+                contrast: page.contrast,
+            },
+            window.appearance(),
+        );
+        let note = cx.new(|cx| {
+            NoteWindow::with_state(
+                cx,
+                &text,
+                tokens,
+                NoteFile {
+                    path: note_path,
+                    identity: note_identity,
+                    disk: note_disk,
+                    failed_path,
+                    draft_id,
+                    recovered,
+                    error,
                 },
-                window.appearance(),
-            );
-            let note = cx.new(|cx| {
-                NoteWindow::with_state(
-                    cx,
-                    text,
-                    tokens,
-                    NoteFile {
-                        path: note_path,
-                        identity: note_identity,
-                        disk: note_disk,
-                        failed_path,
-                        draft_id,
-                        recovered,
-                        error,
-                    },
-                )
+            )
+        });
+        let scale = current_prefs(cx).text_scale;
+        let measure = current_prefs(cx).measure.chars();
+        note.update(cx, |note, cx| {
+            note.editor.update(cx, |editor, cx| {
+                editor.set_scale(scale, cx);
+                editor.set_measure(measure, cx);
             });
-            let scale = current_prefs(cx).text_scale;
-            let measure = current_prefs(cx).measure.chars();
-            note.update(cx, |note, cx| {
-                note.editor.update(cx, |editor, cx| {
-                    editor.set_scale(scale, cx);
-                    editor.set_measure(measure, cx);
-                });
-            });
-            let handle = window.window_handle();
-            let appearance_note = note.downgrade();
-            let appearance_observer = window.observe_window_appearance(move |window, cx| {
-                appearance_note
-                    .update(cx, |note, cx| note.sync_tokens(window, cx))
-                    .ok();
-                cx.refresh_windows();
-            });
-            note.update(cx, |note, cx| {
-                note.handle = Some(handle);
-                note.appearance_observer = Some(appearance_observer);
-                note.activation_observer =
-                    Some(cx.observe_window_activation(window, |note, window, cx| {
-                        if window.is_window_active() {
-                            note.sync_active_modes(cx);
-                        }
-                    }));
-                note.sync_active_modes(cx);
-            });
-            #[cfg(feature = "test-driver")]
-            {
-                *driver_note_in_window.borrow_mut() = Some(note.clone());
+        });
+        let handle = window.window_handle();
+        let appearance_note = note.downgrade();
+        let appearance_observer = window.observe_window_appearance(move |window, cx| {
+            appearance_note
+                .update(cx, |note, cx| note.sync_tokens(window, cx))
+                .ok();
+            cx.refresh_windows();
+        });
+        note.update(cx, |note, cx| {
+            note.handle = Some(handle);
+            note.appearance_observer = Some(appearance_observer);
+            note.activation_observer =
+                Some(cx.observe_window_activation(window, |note, window, cx| {
+                    if window.is_window_active() {
+                        note.sync_active_modes(cx);
+                    }
+                }));
+            note.sync_active_modes(cx);
+        });
+        #[cfg(feature = "test-driver")]
+        {
+            *driver_note_in_window.borrow_mut() = Some(note.clone());
+        }
+        let weak = note.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(note) = weak.upgrade() else {
+                return true;
+            };
+            note.update(cx, |note, cx| note.should_close(window, cx))
+        });
+        let focus_handle = note.read(cx).editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        note
+    });
+
+    cx.spawn(async move |cx| {
+        let _opening_token = opening_token;
+        let result = open_task.await;
+        cx.update(|cx| {
+            let window = match result {
+                Ok(window) => window,
+                Err(error) => {
+                    eprintln!("pilcrow: could not open a Pilcrow note window: {error:#}");
+                    return None;
+                }
+            };
+            if let Some(identity) = identity {
+                register_open(cx, identity, window.into());
             }
-            let weak = note.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                let Some(note) = weak.upgrade() else {
-                    return true;
-                };
-                note.update(cx, |note, cx| note.should_close(window, cx))
-            });
-            let focus_handle = note.read(cx).editor.read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
-            note
+            if let Some(path) = path.as_deref() {
+                remember_recent(cx, path);
+            }
+
+            #[cfg(feature = "test-driver")]
+            if std::env::var_os("PILCROW_TEST_DRIVER").as_deref() == Some(std::ffi::OsStr::new("1"))
+                && let Some(note) = driver_note.borrow().clone()
+            {
+                test_driver::install(cx, window.into(), note);
+            }
+
+            Some(window)
         })
-        .expect("open a Pilcrow note window");
-
-    if let Some(identity) = identity {
-        register_open(cx, identity, window.into());
-    }
-    if let Some(path) = path.as_deref() {
-        remember_recent(cx, path);
-    }
-
-    #[cfg(feature = "test-driver")]
-    if std::env::var_os("PILCROW_TEST_DRIVER").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && let Some(note) = driver_note.borrow().clone()
-    {
-        test_driver::install(cx, window.into(), note);
-    }
-
-    window
+    })
 }
 
 /// Ask for one note, read it in the background, and open or raise its window.
@@ -3071,7 +3132,7 @@ fn open_note_dialog(cx: &mut App) {
                 cx.update(|cx| {
                     open_note_window(
                         cx,
-                        "",
+                        String::new(),
                         None,
                         None,
                         None,
@@ -3079,7 +3140,8 @@ fn open_note_dialog(cx: &mut App) {
                         None,
                         false,
                         Some(format!("Could not open a note: {error}")),
-                    );
+                    )
+                    .detach();
                 });
                 return;
             }
@@ -3087,7 +3149,7 @@ fn open_note_dialog(cx: &mut App) {
                 cx.update(|cx| {
                     open_note_window(
                         cx,
-                        "",
+                        String::new(),
                         None,
                         None,
                         None,
@@ -3095,7 +3157,8 @@ fn open_note_dialog(cx: &mut App) {
                         None,
                         false,
                         Some(format!("Could not open a note: {error}")),
-                    );
+                    )
+                    .detach();
                 });
                 return;
             }
@@ -3117,20 +3180,20 @@ fn open_note_dialog(cx: &mut App) {
             .await;
 
         let path_for_ui = path.clone();
-        cx.update(move |cx| {
+        let open_task = cx.update(move |cx| {
             if let Some(identity) = identity.as_ref()
                 && let Some(existing) = lookup_open(cx, identity)
                 && focus_note(cx, existing)
             {
                 close_startup_untitled_if_pristine(cx);
-                return;
+                return None;
             }
 
             match read_result {
                 Ok((text, disk)) => {
-                    open_note_window(
+                    let task = open_note_window(
                         cx,
-                        &text,
+                        text,
                         Some(path_for_ui),
                         identity,
                         Some(disk),
@@ -3139,12 +3202,12 @@ fn open_note_dialog(cx: &mut App) {
                         false,
                         None,
                     );
-                    close_startup_untitled_if_pristine(cx);
+                    Some(task)
                 }
                 Err(error) => {
                     open_note_window(
                         cx,
-                        "",
+                        String::new(),
                         None,
                         None,
                         None,
@@ -3152,10 +3215,17 @@ fn open_note_dialog(cx: &mut App) {
                         None,
                         false,
                         Some(format!("Could not open {}: {error}", path_for_ui.display())),
-                    );
+                    )
+                    .detach();
+                    None
                 }
             }
         });
+        if let Some(task) = open_task
+            && task.await.is_some()
+        {
+            cx.update(close_startup_untitled_if_pristine);
+        }
     })
     .detach();
 }
@@ -3169,7 +3239,7 @@ fn recover_drafts(cx: &mut App) -> usize {
     for draft in drafts::list_from(&root) {
         open_note_window(
             cx,
-            &draft.text,
+            draft.text,
             None,
             None,
             None,
@@ -3177,7 +3247,8 @@ fn recover_drafts(cx: &mut App) -> usize {
             Some(draft.id),
             true,
             None,
-        );
+        )
+        .detach();
         recovered += 1;
     }
     recovered
@@ -3317,7 +3388,7 @@ pub fn install(cx: &mut App) {
     })
     .detach();
     cx.on_action(|_: &NewNote, cx| {
-        open_note_window(cx, "", None, None, None, None, None, false, None);
+        open_note_window(cx, String::new(), None, None, None, None, None, false, None).detach();
     });
     cx.on_action(|_: &Open, cx| open_note_dialog(cx));
     cx.on_action(|action: &OpenRecent, cx| open_note_path(cx, action.path.clone()));
@@ -3332,6 +3403,7 @@ fn set_startup_blank(cx: &mut App, handle: Option<WindowHandle<NoteWindow>>) {
 }
 
 fn close_startup_untitled_if_pristine(cx: &mut App) {
+    cx.set_global(StartupBlankPending(false));
     let Some(blank) = cx.try_global::<StartupBlank>().and_then(|state| state.0) else {
         return;
     };
@@ -3376,7 +3448,7 @@ pub fn run() {
     let application = gpui_platform::application().with_quit_mode(QuitMode::Default);
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            open_note_window(cx, "", None, None, None, None, None, false, None);
+            open_note_window(cx, String::new(), None, None, None, None, None, false, None).detach();
         }
     });
     application.on_open_urls(move |urls| {
@@ -3394,12 +3466,21 @@ pub fn run() {
                 }
             }
         }
-        let startup_blank = if has_launch || (!opened_from_url && restore_session(cx) == 0) {
+        let restored = if !has_launch && !opened_from_url {
+            restore_session(cx)
+        } else {
+            0
+        };
+        let recovered = recover_drafts(cx);
+        if has_launch || (!opened_from_url && restored == 0 && recovered == 0) {
             let is_blank_fallback =
                 !has_launch && note.path.is_none() && note.text.is_empty() && note.error.is_none();
-            let handle = open_note_window(
+            if is_blank_fallback {
+                cx.set_global(StartupBlankPending(true));
+            }
+            let task = open_note_window(
                 cx,
-                &note.text,
+                note.text,
                 note.path,
                 note.identity,
                 note.disk,
@@ -3408,11 +3489,28 @@ pub fn run() {
                 false,
                 note.error,
             );
-            is_blank_fallback.then_some(handle)
-        } else {
-            None
-        };
-        set_startup_blank(cx, startup_blank);
+            if is_blank_fallback {
+                cx.spawn(async move |cx| {
+                    let Some(handle) = task.await else {
+                        cx.update(|cx| cx.set_global(StartupBlankPending(false)));
+                        return;
+                    };
+                    cx.update(|cx| {
+                        let still_wanted = cx
+                            .try_global::<StartupBlankPending>()
+                            .is_some_and(|pending| pending.0);
+                        cx.set_global(StartupBlankPending(false));
+                        set_startup_blank(cx, Some(handle));
+                        if !still_wanted {
+                            close_startup_untitled_if_pristine(cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                task.detach();
+            }
+        }
         cx.spawn(async move |cx| {
             while let Ok(urls) = url_receiver.recv().await {
                 cx.update(|cx| {
@@ -3425,9 +3523,6 @@ pub fn run() {
             }
         })
         .detach();
-        if recover_drafts(cx) > 0 {
-            close_startup_untitled_if_pristine(cx);
-        }
         cx.activate(true);
     });
 }
