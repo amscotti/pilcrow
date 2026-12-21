@@ -381,10 +381,13 @@ The page wrapper, not the custom paint element, owns the accessibility node:
 The accessibility tree is exercised by an opt-in real-window xa11y test. Linux
 CI runs it under X11/AT-SPI; macOS is best effort because the runner needs TCC
 permissions. On macOS, `pilcrow-app/src/macos_a11y.rs` also forwards
-`accessibilityFocusedUIElement` from `GPUIView` (the first responder) to its
-AccessKit-subclassed content view to work around `zed-industries/gpui#201`, so
-Speak Selection and other assistive clients resolve the focused `AXTextArea`
-and its selected text rather than `AXWindow`.
+`accessibilityFocusedUIElement` from `GPUIView` (the first responder) only to
+an `AccessKitSubclassOf...` content view to work around `zed-industries/gpui#201`,
+and re-delivers `windowDidBecomeKey:` once `a11y_init` has run so newly opened
+key windows seed AccessKit's `is_view_focused = true`. On the very first
+accessibility activation before any assistive client has queried the window,
+pinned GPUI (`a923622`) still returns a placeholder `Role::Window` tree and
+refreshes on the next frame; eliminating that requires a GPUI change.
 
 ---
 

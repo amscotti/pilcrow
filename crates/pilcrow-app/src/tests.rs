@@ -1245,6 +1245,22 @@ fn appearance_icon_toggle_cycles_and_has_distinct_svgs(cx: &mut TestAppContext) 
     let window = open_window(cx, "hello", None, None);
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
+    let tokens =
+        cx.update(|window, cx| prefs::tokens(prefs::current_for_test(cx), window.appearance()));
+    for appearance in [
+        prefs::Appearance::Auto,
+        prefs::Appearance::Light,
+        prefs::Appearance::Dark,
+    ] {
+        let mut icon = appearance_icon(appearance, tokens);
+        // `Svg::paint` skips emitting a monochrome sprite unless `style.text.color`
+        // is set directly on the `Svg` element.
+        assert_eq!(
+            icon.style().text.color,
+            Some(tokens.dim),
+            "appearance icon {appearance:?} has no direct text_color and would paint nothing"
+        );
+    }
     let toggle = cx
         .debug_bounds("appearance-toggle")
         .expect("appearance icon toggle bounds");

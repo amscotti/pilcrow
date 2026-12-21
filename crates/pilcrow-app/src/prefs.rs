@@ -227,7 +227,7 @@ pub fn load() -> Prefs {
     load_from(&prefs_path())
 }
 
-/// Preferences are three small fields; anything past this size is not a
+/// Preferences are five small fields; anything past this size is not a
 /// settings file this app wrote and is treated like a corrupt one.
 const MAX_PREFS_BYTES: u64 = 1024 * 1024;
 

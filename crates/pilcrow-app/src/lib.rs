@@ -1963,6 +1963,7 @@ impl Render for NoteWindow {
             .child(stats);
         let appearance = div()
             .id("appearance-toggle")
+            .group("appearance-toggle")
             .role(Role::Button)
             .aria_label(format!("Appearance: {}", page_prefs.appearance.label()))
             .debug_selector(|| "appearance-toggle".into())
@@ -1971,13 +1972,7 @@ impl Render for NoteWindow {
             .items_center()
             .justify_center()
             .size(px(18.0))
-            .text_color(self.tokens.dim)
-            .hover(|style| style.text_color(self.tokens.mid))
-            .child(
-                svg()
-                    .data(appearance_icon_svg(page_prefs.appearance))
-                    .size(px(13.0)),
-            )
+            .child(appearance_icon(page_prefs.appearance, self.tokens))
             .on_click(cx.listener(Self::on_appearance_click));
 
         let right = div()
@@ -3162,6 +3157,9 @@ fn open_note_window_framed(
         let _opening_token = opening_token;
         let _pending_token = pending_token;
         let result = open_task.await;
+        if result.is_ok() {
+            macos_a11y::sync_focus_for_key_window();
+        }
         cx.update(|cx| {
             let window = match result {
                 Ok(window) => window,
@@ -3339,6 +3337,16 @@ fn recover_drafts(cx: &mut App) -> usize {
     })
     .detach();
     count
+}
+
+fn appearance_icon(appearance: prefs::Appearance, tokens: Tokens) -> gpui::Svg {
+    // GPUI's `Svg::paint` only emits a monochrome sprite when `style.text.color`
+    // is set directly on the `svg()` element itself (not inherited from a parent).
+    svg()
+        .data(appearance_icon_svg(appearance))
+        .size(px(13.0))
+        .text_color(tokens.dim)
+        .group_hover("appearance-toggle", |style| style.text_color(tokens.mid))
 }
 
 fn appearance_icon_svg(appearance: prefs::Appearance) -> &'static [u8] {

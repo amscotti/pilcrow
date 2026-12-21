@@ -4931,6 +4931,31 @@ fn dragging_past_viewport_edges_autoscrolls_and_extends_selection(cx: &mut TestA
         after_up.1
     );
     cx.simulate_mouse_up(above, MouseButton::Left, gpui::Modifiers::default());
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(64));
+    cx.run_until_parked();
+    let after_release = editor.read_with(&cx, |editor, _| {
+        assert!(!editor.mouse_selecting);
+        assert!(editor.drag_autoscroll_task.is_none());
+        editor.scroll
+    });
+    assert!((after_release - after_up.0).abs() < 0.01);
+
+    // Entering Reading view mid-drag cancels the active drag and autoscroll task.
+    redraw(&mut cx);
+    let start_again = editor.read_with(&cx, |editor, _| {
+        let line = &editor.last_lines[2];
+        point(line.bounds.left() + px(10.0), line.bounds.top() + px(5.0))
+    });
+    cx.simulate_mouse_down(start_again, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(below, Some(MouseButton::Left), gpui::Modifiers::default());
+    assert!(editor.read_with(&cx, |editor, _| editor.drag_autoscroll_task.is_some()));
+    cx.dispatch_action(ToggleReading);
+    editor.read_with(&cx, |editor, _| {
+        assert!(editor.reading);
+        assert!(!editor.mouse_selecting);
+        assert!(editor.drag_autoscroll_task.is_none());
+    });
 }
 
 #[gpui::test]

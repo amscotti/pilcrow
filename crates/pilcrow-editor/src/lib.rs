@@ -1868,6 +1868,9 @@ impl EditorView {
 
     fn toggle_reading(&mut self, _: &ToggleReading, window: &mut Window, cx: &mut Context<Self>) {
         let entering = !self.reading;
+        if entering {
+            self.end_drag(window);
+        }
         let display_blocks = self.cached_display_blocks();
         if entering {
             let doc_offset = if self.scroll <= 1.0 {
@@ -2800,11 +2803,12 @@ impl EditorView {
             && matches!(prev.kind, BlockKind::Paragraph | BlockKind::Quote)
         {
             let prev_look = style::look_scaled(prev, self.scale);
-            let prev_x = layout
-                .lines()
-                .iter()
-                .rev()
-                .find(|placed| placed.block as usize == block_index - 1 && !placed.rule)
+            let lines = layout.lines();
+            let idx = lines.partition_point(|placed| (placed.block as usize) < block_index);
+            let prev_x = idx
+                .checked_sub(1)
+                .and_then(|i| lines.get(i))
+                .filter(|placed| placed.block as usize == block_index - 1 && !placed.rule)
                 .map_or(prev_look.indent, |placed| placed.x);
             let y = (top - prev_look.gap).max(0.0);
             let h = style::line_height(prev_look);
@@ -4134,8 +4138,7 @@ impl EditorView {
             return;
         }
         let Some(offset) = self.hit_test_offset(event.position) else {
-            self.mouse_selecting = false;
-            self.mouse_down_offset = None;
+            self.end_drag(window);
             return;
         };
         if event.click_count == 1
@@ -4369,7 +4372,9 @@ impl EditorView {
         }
         self.last_drag_position = Some(event.position);
         self.update_drag_autoscroll(event.position, window, cx);
-        if self.extend_drag_selection(event.position, window, cx) {
+        if self.extend_drag_selection(event.position, window, cx)
+            && self.drag_autoscroll_task.is_none()
+        {
             self.reveal_caret();
         }
     }
