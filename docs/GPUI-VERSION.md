@@ -152,9 +152,10 @@ any bump.
 2. **Text shaping is UI-thread work.** `WindowTextSystem` uses `Cell`/`RefCell`
    caches and is not `Sync`; `TextSystem` likewise has a `RefCell`-based line
    cache. Do not share it across threads. Use visible-only shaping and caches.
-3. **`gpui_platform` is unpublished.** A git dependency requires network access
-   on a clean build; CI should cache or vendor the checkout. Record the commit
-   in artifacts.
+3. **`gpui` and `gpui_platform` are unpublished git dependencies.** Both are
+   pinned to the standalone `zed-industries/gpui` repository, so a clean build
+   requires network access; CI should cache or vendor the checkout. Record the
+   commit in artifacts.
 4. **Windows/Linux menus are stored, not drawn.** The app must render its own
    menu from the model. The command palette is the fallback.
 5. **Rich clipboard formats are not in `ClipboardItem`.** HTML copy needs a
@@ -164,8 +165,9 @@ any bump.
 
 ## Upgrade procedure
 
-1. Pick a target Zed commit; read its GPUI changelog/commits and the diff for
-   `crates/gpui`, `crates/gpui_platform`, and platform crates.
+1. Pick a target `zed-industries/gpui` commit or release tag; read its
+   changelog/commits and the diff for `crates/gpui`, `crates/gpui_platform`,
+   and platform crates.
 2. Update both `gpui` and `gpui_platform` to the same rev in one PR.
 3. Run `cargo update -p gpui -p gpui_platform` and commit `Cargo.lock`.
 4. Run the full core + GPUI test suite on macOS, Windows and Linux.
@@ -184,7 +186,7 @@ evaluate `gpui-pre 0.3.x` as a single-family replacement:
 
 - It is a crates.io snapshot, so builds are reproducible without git.
 - It is not official; audit the snapshot and its license/notice.
-- It may lag Zed `main`; the editor/app code will need API adjustments.
+- It may lag `zed-industries/gpui` `main`; the editor/app code will need API adjustments.
 - Do not mix it with official GPUI crates in the same dependency graph.
 
 Record the decision in this file if the fallback is taken.

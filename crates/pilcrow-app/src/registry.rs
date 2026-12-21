@@ -61,6 +61,18 @@ pub(crate) fn reserve_opening(cx: &mut App, identity: &Path) -> Option<Arc<()>> 
     })
 }
 
+/// Return whether a canonical identity currently has an async
+/// `App::open_window` task in flight.
+pub(crate) fn is_opening(cx: &mut App, identity: &Path) -> bool {
+    if cx.try_global::<OpenNotes>().is_none() {
+        return false;
+    }
+    cx.update_global::<OpenNotes, _>(|registry, _| {
+        registry.opening.retain(|_, token| token.strong_count() > 0);
+        registry.opening.contains_key(identity)
+    })
+}
+
 /// Claim a path for Save As before its write starts. `true` when this window
 /// already owns the path.
 pub(crate) fn reserve_open(cx: &mut App, identity: &Path, handle: AnyWindowHandle) -> bool {
@@ -71,6 +83,10 @@ pub(crate) fn reserve_open(cx: &mut App, identity: &Path, handle: AnyWindowHandl
         registry
             .reserved
             .retain(|_, existing| live.contains(existing));
+        registry.opening.retain(|_, token| token.strong_count() > 0);
+        if registry.opening.contains_key(identity) {
+            return false;
+        }
         if let Some(existing) = registry.notes.get(identity) {
             return *existing == handle;
         }

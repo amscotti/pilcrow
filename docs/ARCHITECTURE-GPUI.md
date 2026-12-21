@@ -2,7 +2,7 @@
 
 **Status:** current
 
-**Updated:** 2026-11-08
+**Updated:** 2026-12-20
 
 **Scope:** the Rust/GPUI app in `crates/`.
 

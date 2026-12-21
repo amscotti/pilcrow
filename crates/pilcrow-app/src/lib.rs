@@ -34,8 +34,8 @@ use pilcrow_ui::theme::Tokens;
 
 use file::DiskState;
 use registry::{
-    ensure_registry, forget_window, lookup_open, register_open, release_reservation, reserve_open,
-    reserve_opening,
+    ensure_registry, forget_window, is_opening, lookup_open, register_open, release_reservation,
+    reserve_open, reserve_opening,
 };
 use save::{ActiveSave, SaveFailure, SaveGuard, SaveRequest, SaveState};
 
@@ -106,6 +106,40 @@ impl Global for StartupBlank {}
 struct StartupBlankPending(bool);
 
 impl Global for StartupBlankPending {}
+
+/// Tracks live async window-open tasks via weak tokens so `on_reopen` does not
+/// create a spurious blank window while opens are still in flight. Tokens
+/// auto-clear when dropped, even if a task is cancelled.
+#[derive(Default)]
+struct PendingOpens(Vec<std::sync::Weak<()>>);
+
+impl Global for PendingOpens {}
+
+fn begin_pending_open(cx: &mut App) -> Arc<()> {
+    if cx.try_global::<PendingOpens>().is_none() {
+        cx.set_global(PendingOpens::default());
+    }
+    let token = Arc::new(());
+    cx.update_global::<PendingOpens, _>(|pending, _| {
+        pending.0.retain(|entry| entry.strong_count() > 0);
+        pending.0.push(Arc::downgrade(&token));
+    });
+    token
+}
+
+fn has_pending_opens(cx: &mut App) -> bool {
+    if cx.try_global::<PendingOpens>().is_none() {
+        return false;
+    }
+    cx.update_global::<PendingOpens, _>(|pending, _| {
+        pending.0.retain(|entry| entry.strong_count() > 0);
+        !pending.0.is_empty()
+    })
+}
+
+fn should_open_on_reopen(cx: &mut App) -> bool {
+    cx.windows().is_empty() && !has_pending_opens(cx)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ActiveEditorModes {
@@ -812,7 +846,8 @@ impl NoteWindow {
                             release_reservation(cx, &identity, handle);
                         }
                         let owner = lookup_open(cx, &adopted_identity);
-                        if owner.is_some_and(|owner| owner != handle) {
+                        let opening = is_opening(cx, &adopted_identity);
+                        if owner.is_some_and(|owner| owner != handle) || opening {
                             release_reservation(cx, &identity, handle);
                             self.close_after_save = false;
                             self.close_revision = None;
@@ -1546,9 +1581,9 @@ impl NoteWindow {
                 .await;
             let allowed = this
                 .update(cx, |note, cx| {
-                    let already_open = identity
-                        .as_ref()
-                        .is_some_and(|identity| lookup_open(cx, identity).is_some());
+                    let already_open = identity.as_ref().is_some_and(|identity| {
+                        lookup_open(cx, identity).is_some() || is_opening(cx, identity)
+                    });
                     if already_open || note.identity == identity {
                         note.error = Some(format!(
                             "Not exporting over the open note {}; choose another name.",
@@ -2373,7 +2408,7 @@ fn focus_note(cx: &mut App, handle: AnyWindowHandle) -> bool {
 
 /// Conservative non-client frame insets `(side, top, bottom)` in logical
 /// pixels so client-coordinate bounds keep the OS title bar and borders inside
-/// the display work area. `gpui_windows` splits vertical non-client chrome
+/// the display work area. `gpui_platform_windows` splits vertical non-client chrome
 /// evenly across top and bottom (~20 px each for standard SSD chrome), so we
 /// reserve 24 px symmetrically for DPI/theme headroom. macOS uses a transparent
 /// title bar and Linux WMs clamp outer frames.
@@ -2679,7 +2714,7 @@ fn restore_session(cx: &mut App) -> usize {
         }
         if identity
             .as_ref()
-            .is_some_and(|identity| lookup_open(cx, identity).is_some())
+            .is_some_and(|identity| lookup_open(cx, identity).is_some() || is_opening(cx, identity))
         {
             continue;
         }
@@ -2770,6 +2805,11 @@ fn open_note_path(cx: &mut App, path: PathBuf) {
                 return (None, None);
             }
             let Some((existed, read)) = read_outcome else {
+                // An in-flight open already owns this identity; do not spin-retry
+                // while it finishes opening and focusing.
+                if identity.as_ref().is_some_and(|id| is_opening(cx, id)) {
+                    return (None, None);
+                }
                 // Window closed between the identity snapshot and UI update;
                 // read the file now.
                 return (Some(path), None);
@@ -2998,6 +3038,7 @@ fn open_note_window_framed(
         },
         None => None,
     };
+    let pending_token = begin_pending_open(cx);
     let title = note_title(&text, path.as_deref());
     let draft_id = if path.is_none() && draft_id.is_none() {
         Some(drafts::new_id())
@@ -3084,6 +3125,7 @@ fn open_note_window_framed(
 
     cx.spawn(async move |cx| {
         let _opening_token = opening_token;
+        let _pending_token = pending_token;
         let result = open_task.await;
         cx.update(|cx| {
             let window = match result {
@@ -3235,23 +3277,33 @@ fn open_note_dialog(cx: &mut App) {
 /// person explicitly discards the recovery.
 fn recover_drafts(cx: &mut App) -> usize {
     let root = app_data_root(cx);
-    let mut recovered = 0;
-    for draft in drafts::list_from(&root) {
-        open_note_window(
-            cx,
-            draft.text,
-            None,
-            None,
-            None,
-            None,
-            Some(draft.id),
-            true,
-            None,
-        )
-        .detach();
-        recovered += 1;
+    let drafts = drafts::list_from(&root);
+    let count = drafts.len();
+    if count == 0 {
+        return 0;
     }
-    recovered
+    let pending_token = begin_pending_open(cx);
+    cx.spawn(async move |cx| {
+        let _pending_token = pending_token;
+        for draft in drafts {
+            let task = cx.update(|cx| {
+                open_note_window(
+                    cx,
+                    draft.text,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(draft.id),
+                    true,
+                    None,
+                )
+            });
+            let _ = task.await;
+        }
+    })
+    .detach();
+    count
 }
 
 pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
@@ -3439,6 +3491,78 @@ fn has_launch_note(has_env_open: bool, note: &InitialNote) -> bool {
     has_env_open || note.path.is_some() || note.error.is_some()
 }
 
+fn open_startup_windows(cx: &mut App, note: InitialNote, has_launch: bool, opened_from_url: bool) {
+    if has_launch {
+        // Open the requested launch note before recovering drafts so the single-shot
+        // test-driver binds to the launch note rather than a leftover draft.
+        let pending_token = begin_pending_open(cx);
+        let launch_task = open_note_window(
+            cx,
+            note.text,
+            note.path,
+            note.identity,
+            note.disk,
+            note.failed_path,
+            None,
+            false,
+            note.error,
+        );
+        cx.spawn(async move |cx| {
+            let _pending_token = pending_token;
+            let _ = launch_task.await;
+            cx.update(|cx| {
+                recover_drafts(cx);
+            });
+        })
+        .detach();
+        return;
+    }
+    let restored = if !opened_from_url {
+        restore_session(cx)
+    } else {
+        0
+    };
+    let recovered = recover_drafts(cx);
+    if !opened_from_url && restored == 0 && recovered == 0 {
+        let is_blank_fallback = note.path.is_none() && note.text.is_empty() && note.error.is_none();
+        if is_blank_fallback {
+            cx.set_global(StartupBlankPending(true));
+        }
+        let task = open_note_window(
+            cx,
+            note.text,
+            note.path,
+            note.identity,
+            note.disk,
+            note.failed_path,
+            None,
+            false,
+            note.error,
+        );
+        if is_blank_fallback {
+            cx.spawn(async move |cx| {
+                let Some(handle) = task.await else {
+                    cx.update(|cx| cx.set_global(StartupBlankPending(false)));
+                    return;
+                };
+                cx.update(|cx| {
+                    let still_wanted = cx
+                        .try_global::<StartupBlankPending>()
+                        .is_some_and(|pending| pending.0);
+                    cx.set_global(StartupBlankPending(false));
+                    set_startup_blank(cx, Some(handle));
+                    if !still_wanted {
+                        close_startup_untitled_if_pristine(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            task.detach();
+        }
+    }
+}
+
 /// Launch the application.
 pub fn run() {
     let has_open = std::env::var_os("PILCROW_OPEN").is_some_and(|path| !path.is_empty());
@@ -3447,7 +3571,7 @@ pub fn run() {
     let (url_sender, url_receiver) = async_channel::unbounded();
     let application = gpui_platform::application().with_quit_mode(QuitMode::Default);
     application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
+        if should_open_on_reopen(cx) {
             open_note_window(cx, String::new(), None, None, None, None, None, false, None).detach();
         }
     });
@@ -3466,51 +3590,7 @@ pub fn run() {
                 }
             }
         }
-        let restored = if !has_launch && !opened_from_url {
-            restore_session(cx)
-        } else {
-            0
-        };
-        let recovered = recover_drafts(cx);
-        if has_launch || (!opened_from_url && restored == 0 && recovered == 0) {
-            let is_blank_fallback =
-                !has_launch && note.path.is_none() && note.text.is_empty() && note.error.is_none();
-            if is_blank_fallback {
-                cx.set_global(StartupBlankPending(true));
-            }
-            let task = open_note_window(
-                cx,
-                note.text,
-                note.path,
-                note.identity,
-                note.disk,
-                note.failed_path,
-                None,
-                false,
-                note.error,
-            );
-            if is_blank_fallback {
-                cx.spawn(async move |cx| {
-                    let Some(handle) = task.await else {
-                        cx.update(|cx| cx.set_global(StartupBlankPending(false)));
-                        return;
-                    };
-                    cx.update(|cx| {
-                        let still_wanted = cx
-                            .try_global::<StartupBlankPending>()
-                            .is_some_and(|pending| pending.0);
-                        cx.set_global(StartupBlankPending(false));
-                        set_startup_blank(cx, Some(handle));
-                        if !still_wanted {
-                            close_startup_untitled_if_pristine(cx);
-                        }
-                    });
-                })
-                .detach();
-            } else {
-                task.detach();
-            }
-        }
+        open_startup_windows(cx, note, has_launch, opened_from_url);
         cx.spawn(async move |cx| {
             while let Ok(urls) = url_receiver.recv().await {
                 cx.update(|cx| {
