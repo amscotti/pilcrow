@@ -8,6 +8,31 @@ between you and the sentence.
 
 The application is the Rust workspace under `crates/`, built on GPUI.
 
+## Installation
+
+Prebuilt unsigned release archives (`Pilcrow-<version>-macos-arm64.app.zip`,
+Linux `.tar.gz`, and Windows `.zip`) are published on
+[GitHub Releases](https://github.com/amscotti/pilcrow/releases).
+
+### macOS (Apple Silicon)
+
+Download `Pilcrow-<version>-macos-arm64.app.zip` (for example,
+`Pilcrow-v1.2.0-macos-arm64.app.zip`), unzip it, and move `Pilcrow.app` to
+`/Applications`.
+
+Because macOS builds are unsigned and not notarized (`PILCROW_SIGN=0`),
+Gatekeeper blocks the downloaded app on first launch. Clear the quarantine
+attribute on `Pilcrow.app` in Terminal and open it:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Pilcrow.app
+open /Applications/Pilcrow.app
+```
+
+This removes quarantine only for `Pilcrow.app` without disabling Gatekeeper
+system-wide. No separate `codesign` step is required on Apple Silicon because
+the release binary already has the linker's ad-hoc signature.
+
 ## Quick start
 
 Requirements: Rust 1.100 (the repository pins it in `rust-toolchain.toml`) and,
