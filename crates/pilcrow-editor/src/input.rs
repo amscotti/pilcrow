@@ -208,6 +208,20 @@ impl EntityInputHandler for EditorView {
             {
                 find.finish_composition();
             }
+            if let (Some(range), Some(comp)) = (range_utf16.as_ref(), find.composition.as_ref()) {
+                let range = find_byte_range_from_utf16(find.value(), range.clone());
+                let mut start =
+                    boundary_at_or_before(find.value(), range.start.min(find.value().len()));
+                let mut end =
+                    boundary_at_or_before(find.value(), range.end.min(find.value().len()));
+                if start > end {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                let comp_end = comp.start.saturating_add(comp.current_len);
+                if start < comp.start || end > comp_end {
+                    find.finish_composition();
+                }
+            }
             let query_changed = if find
                 .composition
                 .as_ref()
@@ -292,6 +306,23 @@ impl EntityInputHandler for EditorView {
             cx.emit(EditorEvent::CompositionEnded);
             if changed {
                 window.notify_text_selection_changed(&self.focus_handle);
+            }
+        }
+
+        if let (Some(range), Some(comp)) = (range_utf16.as_ref(), self.composition.as_ref()) {
+            let range = self.byte_range_from_utf16(range.clone());
+            let mut start = boundary_at_or_before(self.buffer.text(), range.start);
+            let mut end = boundary_at_or_before(self.buffer.text(), range.end);
+            if start > end {
+                std::mem::swap(&mut start, &mut end);
+            }
+            let comp_end = comp.start.saturating_add(comp.current_len);
+            if start < comp.start || end > comp_end {
+                let changed = self.finish_composition();
+                cx.emit(EditorEvent::CompositionEnded);
+                if changed {
+                    window.notify_text_selection_changed(&self.focus_handle);
+                }
             }
         }
 
@@ -472,6 +503,11 @@ impl EntityInputHandler for EditorView {
             if start > end {
                 std::mem::swap(&mut start, &mut end);
             }
+            if let Some(comp) = find.composition.as_ref()
+                && (start < comp.start || end > comp.start.saturating_add(comp.current_len))
+            {
+                find.finish_composition();
+            }
             if find.composition.is_none() {
                 let cursor_before = find.field_cursor(find.field);
                 let anchor_before = find.anchor();
@@ -552,6 +588,16 @@ impl EntityInputHandler for EditorView {
         let mut end = boundary_at_or_before(self.buffer.text(), range.end);
         if start > end {
             std::mem::swap(&mut start, &mut end);
+        }
+
+        if let Some(comp) = self.composition.as_ref()
+            && (start < comp.start || end > comp.start.saturating_add(comp.current_len))
+        {
+            let changed = self.finish_composition();
+            cx.emit(EditorEvent::CompositionEnded);
+            if changed {
+                window.notify_text_selection_changed(&self.focus_handle);
+            }
         }
 
         let selection_before = self.selection_snapshot();

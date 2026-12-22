@@ -3482,20 +3482,37 @@ fn parse_launch_arg_accepts_any_non_flag_path() {
 }
 
 #[test]
-fn load_version_entries_counts_words_with_core_stats() {
+fn load_version_entries_is_lazy_and_detail_counts_words_and_diff() {
     let dir = TempDir::new();
     let note = dir.join("note.md");
     let content = "# Heading\n\n- one two\n日本語";
     backups::snapshot(&dir.0, &note, content.as_bytes()).expect("snapshot");
     let entries = overlays::load_version_entries(&dir.0, &note);
     assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].summary, format!("{} bytes", content.len()));
+
+    let detail =
+        overlays::load_version_detail(0, &entries[0].path, "# Heading\n\n- one three\n日本語")
+            .expect("detail");
     let mut blocks = Vec::new();
     pilcrow_core::scan_blocks(content, &mut blocks);
     let expected = pilcrow_core::stats::count_words(content, &blocks);
+    assert_eq!(detail.words, expected);
+    assert_eq!(detail.diff.added, 1);
+    assert_eq!(detail.diff.removed, 1);
     assert!(
-        entries[0].summary.starts_with(&format!("{expected} words")),
-        "expected {expected} words, got {:?}",
-        entries[0].summary
+        detail
+            .diff
+            .rows
+            .iter()
+            .any(|r| r.kind == overlays::DiffKind::Removed && r.text == "- one two")
+    );
+    assert!(
+        detail
+            .diff
+            .rows
+            .iter()
+            .any(|r| r.kind == overlays::DiffKind::Added && r.text == "- one three")
     );
 }
 
@@ -3830,4 +3847,423 @@ fn launch_note_opens_before_recovered_drafts(cx: &mut TestAppContext) {
             .collect()
     });
     assert_eq!(texts, vec!["launch content", "leftover draft"]);
+}
+
+#[gpui::test]
+fn dirty_titled_quit_journal_is_durable_and_skips_clipboard_fallback(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let path = dir.join("titled.md");
+    file::write_atomic(&path, b"original").expect("fixture");
+    cx.update(|cx| cx.set_global(AppDataRoot(data.clone())));
+
+    let window = open_window_with_disk(cx, "original", &path);
+    {
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("end");
+        vcx.simulate_input(" edited");
+    }
+
+    let (work, clipboard) = cx.update(prepare_quit);
+    assert_eq!(work.len(), 1);
+    assert!(
+        work[0].journal.is_some(),
+        "recovery journal should be written"
+    );
+    assert!(
+        clipboard.is_empty(),
+        "successful recovery journal must mark note durable and never trigger clipboard fallback: {clipboard:?}"
+    );
+    finish_quit(work);
+    let (saved, _) = file::read(&path).expect("saved on quit");
+    assert_eq!(saved, "original edited");
+}
+
+#[gpui::test]
+fn other_platform_quote_shifted_fallback_and_palette_ctrl_n(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        pilcrow_commands::install_app_keybindings_for(cx, pilcrow_commands::Platform::Other);
+    });
+    let window = open_window(cx, "hello quote", None, None);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+
+    // On Linux/Windows US keyboards Shift+. folds into `>`; `ctrl->` must
+    // dispatch Quote while `ctrl-shift-.` remains the last (displayed) binding.
+    let quote_bindings = vcx
+        .update(|window, _| window.bindings_for_action(&pilcrow_commands::editor_actions::Quote));
+    assert!(quote_bindings.len() >= 2);
+    let last_stroke = quote_bindings.last().unwrap().keystrokes()[0].clone();
+    assert_eq!(last_stroke.key(), ".");
+    assert!(last_stroke.modifiers().shift);
+
+    vcx.simulate_keystrokes("ctrl->");
+    assert_eq!(
+        note.read_with(&vcx, |note, cx| note.editor.read(cx).text().to_owned()),
+        "> hello quote"
+    );
+
+    // Open Command Palette and press Ctrl+N: must move selection down, NOT
+    // dispatch NoteWindow's Ctrl+N -> NewNote to open a second window.
+    vcx.dispatch_action(ToggleCommandPalette);
+    assert!(vcx.debug_bounds("command-palette").is_some());
+    let windows_before = vcx.update(|_, cx| cx.windows().len());
+    vcx.simulate_keystrokes("ctrl-n");
+    vcx.run_until_parked();
+    let windows_after = vcx.update(|_, cx| cx.windows().len());
+    assert_eq!(
+        windows_after, windows_before,
+        "Ctrl+N inside Command Palette must not open a new window"
+    );
+    assert_eq!(
+        note.read_with(&vcx, |note, _| note
+            .palette
+            .as_ref()
+            .expect("palette open")
+            .selected),
+        1
+    );
+    vcx.simulate_keystrokes("ctrl-p");
+    assert_eq!(
+        note.read_with(&vcx, |note, _| note
+            .palette
+            .as_ref()
+            .expect("palette open")
+            .selected),
+        0
+    );
+    // Ctrl+Shift+P still toggles the Command Palette closed.
+    vcx.simulate_keystrokes("ctrl-shift-p");
+    assert!(vcx.debug_bounds("command-palette").is_none());
+}
+
+#[test]
+fn windows_illegal_filename_characters_and_trailing_dots_are_sanitized() {
+    assert_eq!(safe_file_stem("What is Pilcrow?"), "What is Pilcrow-");
+    assert_eq!(
+        safe_file_stem("\"Draft\" <1> | *a*..."),
+        "-Draft- -1- - -a-"
+    );
+    assert_eq!(safe_file_stem("a\x00b\x1fc . . "), "a-b-c");
+    assert_eq!(safe_file_stem("...   "), "note");
+    assert_eq!(safe_file_stem("CON"), "CON-note");
+    assert_eq!(safe_file_stem("nul"), "nul-note");
+    assert_eq!(safe_file_stem("COM1"), "COM1-note");
+    assert_eq!(safe_file_stem("lpt9.txt"), "lpt9-note.txt");
+}
+
+#[gpui::test]
+fn suggested_save_name_sanitizes_windows_illegal_characters(cx: &mut TestAppContext) {
+    let window = open_window(cx, "# What is Pilcrow? <1>", None, None);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+    let suggested = note.read_with(&vcx, |note, cx| note.suggested_save_name(cx));
+    assert_eq!(suggested, "What is Pilcrow- -1-.md");
+
+    let window2 = open_window(cx, "# ...", None, None);
+    let mut vcx2 = VisualTestContext::from_window(window2.into(), cx);
+    let note2 = window2.root(&mut vcx2).expect("note root 2");
+    assert_eq!(
+        note2.read_with(&vcx2, |note, cx| note.suggested_save_name(cx)),
+        "Untitled.md"
+    );
+
+    let window3 = open_window(cx, "# CON", None, None);
+    let mut vcx3 = VisualTestContext::from_window(window3.into(), cx);
+    let note3 = window3.root(&mut vcx3).expect("note root 3");
+    assert_eq!(
+        note3.read_with(&vcx3, |note, cx| note.suggested_save_name(cx)),
+        "CON-note.md"
+    );
+
+    let window4 = open_window(cx, "# .md", None, None);
+    let mut vcx4 = VisualTestContext::from_window(window4.into(), cx);
+    let note4 = window4.root(&mut vcx4).expect("note root 4");
+    assert_eq!(
+        note4.read_with(&vcx4, |note, cx| note.suggested_save_name(cx)),
+        "Untitled.md"
+    );
+}
+
+#[gpui::test]
+fn editing_after_save_conflict_clears_stale_conflict_banner_error(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let path = dir.join("conflict-clear.md");
+    file::write_atomic(&path, b"disk v1").expect("v1");
+
+    let window = open_window_with_disk(cx, "disk v1", &path);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+
+    // External modification triggers a conflict on Save.
+    file::write_atomic(&path, b"external v2").expect("v2");
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_input(" local");
+    vcx.dispatch_action(Save);
+    vcx.run_until_parked();
+    assert!(note.read_with(&vcx, |note, _| note.conflict && note.error.is_some()));
+
+    // Making another edit must clear both the conflict permit AND the stale
+    // "Save again to overwrite it." banner error on the next render.
+    vcx.simulate_input("!");
+    let _ = vcx.refresh();
+    note.read_with(&vcx, |note, _| {
+        assert!(!note.conflict, "conflict flag should clear on edit");
+        assert!(
+            note.error.is_none(),
+            "stale conflict banner text lingered after edit: {:?}",
+            note.error
+        );
+    });
+
+    // Also verify calling Save immediately after editing (before a render frame)
+    // clears `self.error` synchronously alongside `self.conflict`.
+    file::write_atomic(&path, b"external v3").expect("v3");
+    vcx.dispatch_action(Save);
+    vcx.run_until_parked();
+    assert!(note.read_with(&vcx, |note, _| note.conflict && note.error.is_some()));
+    vcx.update(|window, cx| {
+        note.update(cx, |note, cx| {
+            note.editor.update(cx, |editor, cx| {
+                editor.replace_document_undoable("disk v1 local!?", window, cx);
+            });
+            note.save(&Save, window, cx);
+            assert!(!note.conflict);
+            assert!(
+                note.error.is_none(),
+                "save() after edit must clear stale conflict error immediately: {:?}",
+                note.error
+            );
+        });
+    });
+}
+
+#[test]
+fn compute_line_diff_handles_lcs_context_collapsing_and_truncation() {
+    // Identical texts produce zero rows.
+    let same = overlays::compute_line_diff("a\nb\n", "a\nb\n");
+    assert_eq!(same.added, 0);
+    assert_eq!(same.removed, 0);
+    assert!(same.rows.is_empty());
+
+    // Trailing-newline-only difference must NOT report "Matches current note".
+    let added_nl = overlays::compute_line_diff("a\nb", "a\nb\n");
+    assert_eq!(added_nl.added, 1);
+    assert_eq!(added_nl.removed, 0);
+    assert!(!added_nl.rows.is_empty());
+    let removed_nl = overlays::compute_line_diff("a\nb\n", "a\nb");
+    assert_eq!(removed_nl.added, 0);
+    assert_eq!(removed_nl.removed, 1);
+    assert!(!removed_nl.rows.is_empty());
+
+    // Long unchanged middle collapses into a separator row.
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    for i in 0..30 {
+        old_lines.push(format!("line {i}"));
+        if i == 15 {
+            new_lines.push("line 15 edited".to_owned());
+        } else {
+            new_lines.push(format!("line {i}"));
+        }
+    }
+    let diff = overlays::compute_line_diff(&old_lines.join("\n"), &new_lines.join("\n"));
+    assert_eq!(diff.added, 1);
+    assert_eq!(diff.removed, 1);
+    assert!(
+        diff.rows
+            .iter()
+            .any(|r| r.kind == overlays::DiffKind::Separator),
+        "long unchanged runs should collapse into separators: {:?}",
+        diff.rows
+    );
+
+    // Huge rewrite (> 250k DP cells) falls back cleanly and bounds displayed rows.
+    let huge_old = (0..600)
+        .map(|i| format!("old {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let huge_new = (0..600)
+        .map(|i| format!("new {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let huge_diff = overlays::compute_line_diff(&huge_old, &huge_new);
+    assert_eq!(huge_diff.added, 600);
+    assert_eq!(huge_diff.removed, 600);
+    assert!(huge_diff.truncated);
+    assert_eq!(huge_diff.rows.len(), 200);
+}
+
+#[gpui::test]
+fn browse_versions_switches_selection_lazily_and_toggles_diff_and_full_views(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let path = dir.join("lazy.md");
+    file::write_atomic(&path, b"alpha\nbeta\ngamma").expect("disk");
+    backups::snapshot(&data, &path, b"alpha\nold-beta\ngamma").expect("snap 1");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    backups::snapshot(&data, &path, b"alpha\nbeta\nold-gamma").expect("snap 2");
+
+    cx.update(|cx| cx.set_global(AppDataRoot(data)));
+    let window = open_window_with_disk(cx, "alpha\nbeta\ngamma", &path);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+
+    vcx.dispatch_action(BrowseVersions);
+    vcx.run_until_parked();
+    note.read_with(&vcx, |note, _| {
+        let modal = note.versions_modal.as_ref().expect("modal open");
+        assert_eq!(modal.entries.len(), 2);
+        let loaded = modal.loaded.as_ref().expect("first snapshot loaded");
+        assert_eq!(loaded.index, 0);
+        assert_eq!(&*loaded.text, "alpha\nbeta\nold-gamma");
+        assert_eq!(loaded.diff.added, 1);
+        assert_eq!(loaded.diff.removed, 1);
+    });
+
+    // Navigate down to load the second snapshot lazily.
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    note.read_with(&vcx, |note, _| {
+        let modal = note.versions_modal.as_ref().expect("modal open");
+        assert_eq!(modal.selected, 1);
+        let loaded = modal.loaded.as_ref().expect("second snapshot loaded");
+        assert_eq!(loaded.index, 1);
+        assert_eq!(&*loaded.text, "alpha\nold-beta\ngamma");
+    });
+
+    // Toggle to Full view and back to Diff view.
+    let full_bounds = vcx
+        .debug_bounds("versions-mode-full")
+        .expect("Full mode button");
+    vcx.simulate_click(full_bounds.center(), gpui::Modifiers::none());
+    assert_eq!(
+        note.read_with(&vcx, |note, _| note
+            .versions_modal
+            .as_ref()
+            .unwrap()
+            .view_mode),
+        overlays::VersionViewMode::Full
+    );
+    let diff_bounds = vcx
+        .debug_bounds("versions-mode-diff")
+        .expect("Diff mode button");
+    vcx.simulate_click(diff_bounds.center(), gpui::Modifiers::none());
+    assert_eq!(
+        note.read_with(&vcx, |note, _| note
+            .versions_modal
+            .as_ref()
+            .unwrap()
+            .view_mode),
+        overlays::VersionViewMode::Diff
+    );
+}
+
+#[gpui::test]
+fn browse_versions_enter_while_loading_or_on_error_does_not_dismiss_modal(cx: &mut TestAppContext) {
+    let dir = TempDir::new();
+    let data = dir.join("data");
+    let path = dir.join("enter-guard.md");
+    file::write_atomic(&path, b"current").expect("disk");
+    backups::snapshot(&data, &path, b"older").expect("snap 1");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    backups::snapshot(&data, &path, b"newer").expect("snap 2");
+
+    cx.update(|cx| cx.set_global(AppDataRoot(data)));
+    let window = open_window_with_disk(cx, "current", &path);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+
+    vcx.dispatch_action(BrowseVersions);
+    vcx.run_until_parked();
+
+    // Move selection down to trigger async load, then press Enter immediately
+    // BEFORE the background load finishes: modal must remain open and note unchanged.
+    vcx.update(|window, cx| {
+        note.update(cx, |note, cx| {
+            note.select_version(1, cx);
+            let m = note.versions_modal.as_ref().expect("modal");
+            assert!(m.loading_selected && m.loaded.is_none());
+            note.restore_selected_version(window, cx);
+        });
+    });
+    assert!(
+        note.read_with(&vcx, |note, _| note.versions_modal.is_some()),
+        "Enter while snapshot is still loading must not dismiss the modal"
+    );
+    assert_eq!(
+        note.read_with(&vcx, |note, cx| note.editor.read(cx).text().to_owned()),
+        "current"
+    );
+
+    // Once loaded, simulate a load error state: Enter must still stay open.
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        note.update(cx, |note, _| {
+            let m = note.versions_modal.as_mut().expect("modal");
+            m.loaded = None;
+            m.selected_error = Some("Unreadable".into());
+        });
+    });
+    vcx.simulate_keystrokes("enter");
+    assert!(
+        note.read_with(&vcx, |note, _| note.versions_modal.is_some()),
+        "Enter on error state must not dismiss the modal"
+    );
+
+    // Re-select entry 0, let it load, then Enter restores and closes cleanly.
+    vcx.simulate_keystrokes("up");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    assert!(note.read_with(&vcx, |note, _| note.versions_modal.is_none()));
+    assert_eq!(
+        note.read_with(&vcx, |note, cx| note.editor.read(cx).text().to_owned()),
+        "newer"
+    );
+}
+
+#[test]
+fn session_word_delta_formats_quietly_only_when_nonzero() {
+    let base = pilcrow_core::Stats {
+        words: 10,
+        chars: 50,
+        reading_seconds: 3,
+    };
+    assert_eq!(session_word_delta_label(10, 10), None);
+    assert_eq!(footer_stats_label(base, 10), base.footer_label());
+
+    assert_eq!(session_word_delta_label(11, 10).as_deref(), Some("+1 word"));
+    assert_eq!(
+        session_word_delta_label(15, 10).as_deref(),
+        Some("+5 words")
+    );
+    assert_eq!(session_word_delta_label(9, 10).as_deref(), Some("-1 word"));
+    assert_eq!(session_word_delta_label(6, 10).as_deref(), Some("-4 words"));
+    assert_eq!(
+        footer_stats_label(base, 7),
+        format!("{} · +3 words", base.footer_label())
+    );
+}
+
+#[gpui::test]
+fn note_window_tracks_session_word_delta_after_stats_pause(cx: &mut TestAppContext) {
+    let window = open_window(cx, "one two", None, None);
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut vcx).expect("note root");
+
+    assert_eq!(note.read_with(&vcx, |note, _| note.session_start_words), 2);
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_input(" three four five");
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(300));
+    vcx.run_until_parked();
+    let label = note.read_with(&vcx, |note, cx| {
+        footer_stats_label(note.editor.read(cx).stats(), note.session_start_words)
+    });
+    assert!(
+        label.ends_with("· +3 words"),
+        "expected session word delta in footer label, got: {label}"
+    );
 }

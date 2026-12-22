@@ -4785,11 +4785,19 @@ fn caret_does_not_jump_when_typing_after_return_in_quote(cx: &mut TestAppContext
     let (mut cx, editor) = editor_window(cx, "> hello");
     cx.simulate_keystrokes("end enter");
     redraw(&mut cx);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "> hello\n> "
+    );
     let on_blank = editor.read_with(&cx, |editor, _| {
         editor.caret_rect().expect("caret on quote blank")
     });
     cx.simulate_input("a");
     redraw(&mut cx);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "> hello\n> a"
+    );
     let after_char = editor.read_with(&cx, |editor, _| {
         editor.caret_rect().expect("caret after quote char")
     });
@@ -4798,6 +4806,11 @@ fn caret_does_not_jump_when_typing_after_return_in_quote(cx: &mut TestAppContext
         "quote caret bounced vertically from {} to {} when typing first char after Return",
         on_blank.origin.y / px(1.0),
         after_char.origin.y / px(1.0),
+    );
+    let dx = (after_char.origin.x - on_blank.origin.x) / px(1.0);
+    assert!(
+        dx > 1.0 && dx < 16.0,
+        "quote caret jumped horizontally by {dx}px when typing one char after Return"
     );
 }
 
@@ -4985,6 +4998,460 @@ fn spellcheck_toggle_clears_and_cancels_marks(cx: &mut TestAppContext) {
     });
     editor.read_with(&cx, |editor, _| {
         assert!(editor.spellcheck_enabled());
-        assert!(editor.spell_task.is_some());
+        assert_eq!(editor.spell_task.is_some(), cfg!(target_os = "macos"));
     });
+}
+
+#[gpui::test]
+fn layout_rebuild_after_edit_clears_stale_rewrap_block(cx: &mut TestAppContext) {
+    let text = "# First Heading\n\nSecond paragraph with enough words to wrap across multiple visual lines on the page cleanly.";
+    let (mut cx, editor) = editor_window(cx, text);
+    redraw(&mut cx);
+    // Edit inside block 2 without repainting first so `rewrap_block` stays
+    // armed when measure/scale/width rebuilds the layout.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer.len();
+            editor.replace_range(end..end, " extra", EditGroup::Typing, window, cx);
+            assert!(
+                editor.rewrap_block.is_some(),
+                "edit in later paragraph should arm rewrap_block"
+            );
+            editor.set_measure(56, cx);
+            assert!(editor.rewrap_block.is_none());
+        });
+    });
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        let layout = editor.layout.as_ref().expect("rebuilt layout");
+        assert!(
+            layout.lines().iter().any(|line| line.block == 0),
+            "heading block 0 disappeared after measure rebuild"
+        );
+        let para_first = layout
+            .lines()
+            .iter()
+            .find(|line| line.block == 2)
+            .expect("paragraph block 2 line");
+        assert_eq!(para_first.start, 0, "paragraph prefix bytes were dropped");
+    });
+
+    // Also verify scale change and width-mismatch rebuild clear armed rewrap_block.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer.len();
+            editor.replace_range(end..end, " more", EditGroup::Typing, window, cx);
+            assert!(editor.rewrap_block.is_some());
+            editor.set_scale(1.25, cx);
+            assert!(editor.rewrap_block.is_none());
+        });
+    });
+    redraw(&mut cx);
+    editor.read_with(&cx, |editor, _| {
+        let layout = editor.layout.as_ref().expect("rebuilt layout");
+        assert!(layout.lines().iter().any(|line| line.block == 0));
+    });
+
+    // Simulate a window resize changing column width between edit and paint.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer.len();
+            editor.replace_range(end..end, " resize", EditGroup::Typing, window, cx);
+            assert!(editor.rewrap_block.is_some());
+            editor.ensure_layout(window, 420.0, 600.0);
+            assert!(editor.rewrap_block.is_none());
+            let layout = editor.layout.as_ref().expect("resized layout");
+            assert!(layout.lines().iter().any(|line| line.block == 0));
+            let para_first = layout
+                .lines()
+                .iter()
+                .find(|line| line.block == 2)
+                .expect("paragraph block 2 line");
+            assert_eq!(para_first.start, 0);
+        });
+    });
+}
+
+#[gpui::test]
+fn ime_out_of_range_replacement_commits_active_composition_safely(cx: &mut TestAppContext) {
+    let (mut cx, editor) = editor_window(cx, "café world");
+    // Place caret at end and begin a live IME composition.
+    cx.simulate_keystrokes("end");
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "日", None, window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "café world日"
+    );
+    // Platform supplies an out-of-range UTF-16 replacement on "café" (0..4)
+    // while composition at the end is live. It must commit the composition
+    // first rather than corrupting composition.start / current_len.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(Some(0..4), "tea", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "tea world日"
+    );
+    assert!(editor.read_with(&cx, |editor, _| editor.composition.is_none()));
+    // Undo undoes "tea" -> "café", second undo undoes the committed "日".
+    cx.simulate_keystrokes(undo_chord());
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "café world日"
+    );
+    cx.simulate_keystrokes(undo_chord());
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "café world"
+    );
+
+    // Also test out-of-range replace_and_mark_text_in_range and defensive UTF-8
+    // boundary snapping in save_text / cancel_composition.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(Some(5..10), "本", None, window, cx);
+            // Out-of-range new mark at 0..4 commits "本" and starts fresh mark.
+            editor.replace_and_mark_text_in_range(Some(0..4), "語", None, window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.text().to_owned()),
+        "語 本"
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.save_text()),
+        "café 本"
+    );
+
+    // Defensive UTF-8 boundary snap: even if composition.start were mid-codepoint,
+    // save_text and cancel_composition must never panic.
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            if let Some(comp) = editor.composition.as_mut() {
+                comp.start = 1; // mid-char of 3-byte "語"
+            }
+            let _ = editor.save_text();
+            editor.cancel_composition(cx);
+        });
+    });
+}
+
+#[gpui::test]
+fn link_url_at_ignores_links_inside_inline_code(cx: &mut TestAppContext) {
+    let text = "---\nref: [meta](https://meta.example)\n---\nSee `[docs](https://example.com)` and **foo [bar** baz](https://overlap.example) and [live](https://rust-lang.org) and [`code`](https://pilcrow.dev)";
+    let (cx, editor) = editor_window(cx, text);
+    let in_frontmatter = text.find("meta").expect("frontmatter link");
+    let inside_code = text.find("docs").expect("inside code");
+    let overlapping_bold = text.find("bar").expect("overlapping emphasis");
+    let live_link = text.find("live").expect("live link");
+    let code_in_link = text.find("code").expect("code in link label");
+    editor.read_with(&cx, |editor, _| {
+        assert_eq!(editor.link_url_at(in_frontmatter), None);
+        assert_eq!(editor.link_url_at(inside_code), None);
+        assert_eq!(editor.link_url_at(overlapping_bold), None);
+        assert_eq!(
+            editor.link_url_at(live_link).as_deref(),
+            Some("https://rust-lang.org")
+        );
+        assert_eq!(
+            editor.link_url_at(code_in_link).as_deref(),
+            Some("https://pilcrow.dev")
+        );
+    });
+}
+
+#[gpui::test]
+fn blockquote_return_continues_nesting_and_exits_cleanly(cx: &mut TestAppContext) {
+    // Nested quote preserves depth and second Return exits cleanly to a paragraph.
+    let (mut vcx, editor) = editor_window(cx, "> > nested");
+    vcx.simulate_keystrokes("end enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> > nested\n> > "
+    );
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> > nested\n\n"
+    );
+    vcx.simulate_input("Outside");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> > nested\n\nOutside"
+    );
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(
+            editor.blocks.last().expect("last block").kind,
+            BlockKind::Paragraph
+        );
+    });
+
+    // Empty single-line quote exits to empty document.
+    let (mut vcx, editor) = editor_window(cx, "> ");
+    vcx.simulate_keystrokes("end enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        ""
+    );
+
+    // Exiting a quote before a following paragraph (`> hello\n\nLater`) must
+    // place the caret on a blank line at x=0 separated from the quote so typing
+    // does NOT become a lazy quote continuation and does NOT jump horizontally.
+    let (mut vcx, editor) = editor_window(cx, "> hello\n\nLater");
+    vcx.simulate_keystrokes("end enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> hello\n> \n\nLater"
+    );
+    vcx.simulate_keystrokes("enter");
+    redraw(&mut vcx);
+    let caret_x_before_type = editor.read_with(&vcx, |editor, _| {
+        let layout = editor.layout.as_ref().expect("layout");
+        let block_index = block_index_for_offset(&editor.blocks, editor.caret());
+        editor
+            .empty_block_caret_band(layout, block_index)
+            .expect("empty block band")
+            .0
+    });
+    assert!(
+        caret_x_before_type.abs() < 1e-3,
+        "exited blockquote caret must sit at x=0, got {caret_x_before_type}"
+    );
+    vcx.simulate_input("Outside");
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "> hello\n\nOutside\nLater");
+        assert_eq!(editor.blocks[0].kind, BlockKind::Quote);
+        assert_eq!(editor.blocks[0].end, "> hello".len());
+        let outside_offset = editor.text().find("Outside").expect("Outside");
+        let block_index = block_index_for_offset(&editor.blocks, outside_offset);
+        assert_eq!(editor.blocks[block_index].kind, BlockKind::Paragraph);
+    });
+    // Undo back past typing and past exit restores `> hello\n> \n\nLater` cleanly.
+    vcx.simulate_keystrokes(undo_chord());
+    vcx.simulate_keystrokes(undo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "> hello\n> \n\nLater");
+        assert_eq!(editor.caret(), "> hello\n> ".len());
+        assert_eq!(editor.selection(), None);
+    });
+
+    // Exiting a quote before a trailing newline (`> hello\n`).
+    let (mut vcx, editor) = editor_window(cx, "> hello\n");
+    vcx.simulate_keystrokes("end enter enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> hello\n\n"
+    );
+    vcx.simulate_input("Outside");
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "> hello\n\nOutside");
+        assert_eq!(editor.blocks[0].kind, BlockKind::Quote);
+        assert_eq!(editor.blocks.last().unwrap().kind, BlockKind::Paragraph);
+    });
+
+    // Exiting a quote between two quote lines (`> a\n> b`).
+    let (mut vcx, editor) = editor_window(cx, "> a\n> b");
+    vcx.simulate_keystrokes("end enter enter");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "> a\n\n\n> b"
+    );
+    vcx.simulate_input("Outside");
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "> a\n\nOutside\n> b");
+        assert_eq!(editor.blocks[0].kind, BlockKind::Quote);
+        let outside_offset = editor.text().find("Outside").expect("Outside");
+        let block_index = block_index_for_offset(&editor.blocks, outside_offset);
+        assert_eq!(editor.blocks[block_index].kind, BlockKind::Paragraph);
+        assert_eq!(editor.blocks.last().unwrap().kind, BlockKind::Quote);
+    });
+}
+
+#[gpui::test]
+fn pasting_http_url_onto_selection_creates_markdown_link(cx: &mut TestAppContext) {
+    let (mut vcx, editor) = editor_window(cx, "Read the docs today");
+    let start = "Read the ".len();
+    let end = start + "docs".len();
+    vcx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(start);
+            editor.caret = end;
+            editor.paste_text("https://example.com/guide\n", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "Read the [docs](https://example.com/guide) today"
+    );
+    // Single undo step reverts to plain text.
+    vcx.simulate_keystrokes(undo_chord());
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "Read the docs today"
+    );
+
+    // Pasting non-http text, mailto, or over a URL replaces normally.
+    vcx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(start);
+            editor.caret = end;
+            editor.paste_text("mailto:hi@example.com", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "Read the mailto:hi@example.com today"
+    );
+
+    // Pasting URL inside a code block replaces normally without Markdown link syntax.
+    let (mut vcx, editor) = editor_window(cx, "```\nword\n```");
+    vcx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(4);
+            editor.caret = 8;
+            editor.paste_text("https://example.com", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "```\nhttps://example.com\n```"
+    );
+
+    // Pasting URL onto a selection inside inline code replaces directly without wrapping.
+    let (mut vcx, editor) = editor_window(cx, "Use `word` here");
+    let code_start = "Use `".len();
+    let code_end = code_start + "word".len();
+    vcx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(code_start);
+            editor.caret = code_end;
+            editor.paste_text("https://example.com", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "Use `https://example.com` here"
+    );
+
+    // Pasting URL onto an existing Markdown link replaces directly without nested brackets.
+    let (mut vcx, editor) = editor_window(cx, "See [docs](https://old.example) now");
+    let link_start = "See ".len();
+    let link_end = link_start + "[docs](https://old.example)".len();
+    vcx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.anchor = Some(link_start);
+            editor.caret = link_end;
+            editor.paste_text("https://new.example", window, cx);
+        });
+    });
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "See https://new.example now"
+    );
+}
+
+#[gpui::test]
+fn ordered_list_renumbers_contiguously_on_return_tab_and_shift_tab(cx: &mut TestAppContext) {
+    let (mut vcx, editor) = editor_window(cx, "1. one\n2. two\n3. three");
+    // Return at end of "1. one" inserts "2. " and renumbers 2->3, 3->4 in one undo step.
+    vcx.simulate_keystrokes("end enter");
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. \n3. two\n4. three");
+        assert_eq!(editor.caret(), "1. one\n2. ".len());
+        assert_eq!(editor.selection(), None);
+    });
+    vcx.simulate_keystrokes(undo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. two\n3. three");
+        assert_eq!(
+            editor.caret(),
+            "1. one".len(),
+            "Undo must restore pre-Return caret, not jump to end of list run"
+        );
+        assert_eq!(editor.selection(), None);
+    });
+    vcx.simulate_keystrokes(redo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. \n3. two\n4. three");
+        assert_eq!(editor.caret(), "1. one\n2. ".len());
+        assert_eq!(editor.selection(), None);
+    });
+
+    // Tab on "2. two" indents it to "  1. two" and renumbers "3. three" -> "2. three".
+    let (mut vcx, editor) = editor_window(cx, "1. one\n2. two\n3. three");
+    vcx.simulate_keystrokes("down");
+    let before_tab_caret = editor.read_with(&vcx, |editor, _| editor.caret());
+    vcx.simulate_keystrokes("tab");
+    let after_tab_caret = editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n  1. two\n2. three");
+        assert_eq!(editor.selection(), None);
+        editor.caret()
+    });
+    vcx.simulate_keystrokes(undo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. two\n3. three");
+        assert_eq!(editor.caret(), before_tab_caret);
+        assert_eq!(editor.selection(), None);
+    });
+    vcx.simulate_keystrokes(redo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n  1. two\n2. three");
+        assert_eq!(editor.caret(), after_tab_caret);
+        assert_eq!(editor.selection(), None);
+    });
+
+    // Shift+Tab outdents it back to "2. two" and renumbers "2. three" -> "3. three".
+    vcx.simulate_keystrokes("shift-tab");
+    let after_shift_tab_caret = editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. two\n3. three");
+        assert_eq!(editor.selection(), None);
+        editor.caret()
+    });
+    // Single undo reverts Shift+Tab + renumbering atomically with exact caret.
+    vcx.simulate_keystrokes(undo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n  1. two\n2. three");
+        assert_eq!(editor.caret(), after_tab_caret);
+        assert_eq!(editor.selection(), None);
+    });
+    vcx.simulate_keystrokes(redo_chord());
+    editor.read_with(&vcx, |editor, _| {
+        assert_eq!(editor.text(), "1. one\n2. two\n3. three");
+        assert_eq!(editor.caret(), after_shift_tab_caret);
+        assert_eq!(editor.selection(), None);
+    });
+}
+
+#[gpui::test]
+fn tab_and_shift_tab_in_fenced_code_and_frontmatter_do_not_renumber_lines(cx: &mut TestAppContext) {
+    let fenced = "```\n1. one\n2. two\n3. three\n```";
+    let (mut vcx, editor) = editor_window(cx, fenced);
+    // Move to line 2 (`2. two`) inside the fenced code block and press Tab.
+    vcx.simulate_keystrokes("down down tab");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "```\n1. one\n\t2. two\n3. three\n```",
+        "Tab inside fenced code must insert a literal tab without renumbering code lines"
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "```\n1. one\n\t2. two\n3. three\n```",
+        "Shift+Tab inside fenced code must not mutate code lines"
+    );
+
+    let frontmatter = "---\ntitle: Test\nnotes: |\n  1. one\n  2. two\n  3. three\n---\nbody";
+    let (mut vcx, editor) = editor_window(cx, frontmatter);
+    vcx.simulate_keystrokes("down down down down tab");
+    assert_eq!(
+        editor.read_with(&vcx, |editor, _| editor.text().to_owned()),
+        "---\ntitle: Test\nnotes: |\n  1. one\n\t  2. two\n  3. three\n---\nbody",
+        "Tab inside frontmatter must not renumber numbered lines"
+    );
 }

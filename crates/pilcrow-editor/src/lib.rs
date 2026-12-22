@@ -775,6 +775,25 @@ struct FindFieldGeometry {
     scroll_x: Pixels,
 }
 
+fn is_http_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !export::is_external_url(trimmed) {
+        return false;
+    }
+    let rest = if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        &trimmed[7..]
+    } else if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+}
+
 /// The editable page.
 pub struct EditorView {
     buffer: Buffer,
@@ -1006,6 +1025,7 @@ impl EditorView {
         }
         self.measure_chars = measure_chars;
         self.layout = None;
+        self.rewrap_block = None;
         self.measured_column.set(f32::NAN);
         self.shape_cache.borrow_mut().lines.clear();
         self.reveal_pending = true;
@@ -1021,6 +1041,7 @@ impl EditorView {
         }
         self.scale = scale;
         self.layout = None;
+        self.rewrap_block = None;
         self.measured_column.set(f32::NAN);
         self.shape_cache.borrow_mut().lines.clear();
         self.reveal_pending = true;
@@ -1792,10 +1813,9 @@ impl EditorView {
             return;
         };
         find.replaced_document = true;
-        find.matches = text_search::find_all(self.buffer.text(), &find.query, find.case_sensitive);
         find.active =
             text_search::next_index(&find.matches, start.saturating_add(replacement.len()), true);
-        self.refresh_find(true, Some(window), cx);
+        self.land_on_find_match(window, cx);
     }
 
     fn replace_one(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1978,7 +1998,8 @@ impl EditorView {
         if composition.committed {
             return self.buffer.text().to_owned();
         }
-        let start = composition.start.min(self.buffer.len());
+        let start =
+            boundary_at_or_before(self.buffer.text(), composition.start.min(self.buffer.len()));
         let end = start
             .saturating_add(composition.current_len)
             .min(self.buffer.len());
@@ -2060,7 +2081,8 @@ impl EditorView {
         let Some(composition) = self.composition.take() else {
             return false;
         };
-        let start = composition.start.min(self.buffer.len());
+        let start =
+            boundary_at_or_before(self.buffer.text(), composition.start.min(self.buffer.len()));
         let end = start
             .saturating_add(composition.current_len)
             .min(self.buffer.len());
@@ -2090,7 +2112,8 @@ impl EditorView {
         let Some(composition) = self.composition.take() else {
             return;
         };
-        let start = composition.start.min(self.buffer.len());
+        let start =
+            boundary_at_or_before(self.buffer.text(), composition.start.min(self.buffer.len()));
         let end = start
             .saturating_add(composition.current_len)
             .min(self.buffer.len());
@@ -2100,7 +2123,9 @@ impl EditorView {
         let edit_end = start + composition.original.len();
         match composition.selection_before {
             Some((anchor, caret)) => {
-                self.anchor = Some(anchor);
+                let anchor = boundary_at_or_before(self.buffer.text(), anchor);
+                let caret = boundary_at_or_before(self.buffer.text(), caret);
+                self.anchor = (anchor != caret).then_some(anchor);
                 self.caret = caret;
             }
             None => {
@@ -2365,7 +2390,7 @@ impl EditorView {
     }
 
     fn schedule_spellcheck(&mut self, cx: &mut Context<Self>) {
-        if !self.spellcheck_enabled {
+        if !cfg!(target_os = "macos") || !self.spellcheck_enabled {
             return;
         }
         let revision = self.buffer.revision();
@@ -2717,6 +2742,7 @@ impl EditorView {
                 revision,
                 self.scale,
             ));
+            self.rewrap_block = None;
         }
         let caret_block = block_index_for_offset(&self.blocks, self.caret);
         let target_y = self.scroll + viewport * 2.0;
@@ -3167,15 +3193,65 @@ impl EditorView {
             return;
         }
         let block_index = block_index_for_offset(&self.blocks, line_start);
-        if self
-            .blocks
-            .get(block_index)
-            .is_none_or(|block| block.kind != BlockKind::ListItem)
-        {
+        let Some(block) = self.blocks.get(block_index).copied() else {
+            self.replace_range(self.caret..self.caret, "\n", EditGroup::Other, window, cx);
+            return;
+        };
+        let body = &text[line_start..line_end];
+        if block.kind == BlockKind::Quote {
+            if let Some((marker_end, continuation)) = lists::quote_prefix(body) {
+                if body[marker_end..].trim_matches([' ', '\t']).is_empty() {
+                    // Enter on an empty quote line exits the blockquote cleanly.
+                    // Whenever a preceding quote line exists in this block,
+                    // ensure a blank line separates it from the caret's line so
+                    // typing starts a fresh paragraph at x=0 instead of merging
+                    // as a lazy quote continuation.
+                    let after = &text[line_end..];
+                    let has_prev_quote = line_start > block.start;
+                    let already_separated =
+                        has_prev_quote && (after == "\n" || after.starts_with("\n\n"));
+                    let replacement = if has_prev_quote && !already_separated {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let old_caret = self.caret;
+                    self.replace_range(
+                        line_start..line_end,
+                        replacement,
+                        EditGroup::Other,
+                        window,
+                        cx,
+                    );
+                    if already_separated {
+                        self.caret = boundary_at_or_before(self.buffer.text(), line_start + 1);
+                        self.anchor = None;
+                        self.history
+                            .set_last_selection_before(Some((old_caret, old_caret)));
+                        self.history
+                            .set_last_selection_after(Some((self.caret, self.caret)));
+                        self.reveal_caret();
+                        window.notify_text_selection_changed(&self.focus_handle);
+                        cx.notify();
+                    }
+                } else {
+                    self.replace_range(
+                        self.caret..self.caret,
+                        &format!("\n{continuation}"),
+                        EditGroup::Other,
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
             self.replace_range(self.caret..self.caret, "\n", EditGroup::Other, window, cx);
             return;
         }
-        let body = &text[line_start..line_end];
+        if block.kind != BlockKind::ListItem {
+            self.replace_range(self.caret..self.caret, "\n", EditGroup::Other, window, cx);
+            return;
+        }
         let Some(item) = lists::parse(body.as_bytes()) else {
             self.replace_range(self.caret..self.caret, "\n", EditGroup::Other, window, cx);
             return;
@@ -3187,9 +3263,50 @@ impl EditorView {
             return;
         }
         let marker = lists::next_marker(body, item);
+        let inserted = format!("\n{marker}");
+        if item.ordered
+            && let Some(run) = lists::contiguous_list_run(text, line_start)
+            && self.caret >= run.start
+            && self.caret <= run.end
+        {
+            let local_insert = self.caret - run.start;
+            let mut working = String::with_capacity((run.end - run.start) + inserted.len() + 16);
+            working.push_str(&text[run.start..self.caret]);
+            working.push_str(&inserted);
+            working.push_str(&text[self.caret..run.end]);
+            let local_caret = local_insert + inserted.len();
+            if let Some(renumbered) =
+                lists::renumber_ordered_run(&working, local_caret, false, &[local_caret])
+            {
+                let mut final_replacement =
+                    String::with_capacity(working.len() + renumbered.replacement.len());
+                final_replacement.push_str(&working[..renumbered.range.start]);
+                final_replacement.push_str(&renumbered.replacement);
+                final_replacement.push_str(&working[renumbered.range.end..]);
+                let target_caret = run.start + renumbered.mapped_offsets[0];
+                let old_caret = self.caret;
+                self.replace_range(
+                    run.start..run.end,
+                    &final_replacement,
+                    EditGroup::Other,
+                    window,
+                    cx,
+                );
+                self.caret = boundary_at_or_before(self.buffer.text(), target_caret);
+                self.anchor = None;
+                self.history
+                    .set_last_selection_before(Some((old_caret, old_caret)));
+                self.history
+                    .set_last_selection_after(Some((self.caret, self.caret)));
+                self.reveal_caret();
+                window.notify_text_selection_changed(&self.focus_handle);
+                cx.notify();
+                return;
+            }
+        }
         self.replace_range(
             self.caret..self.caret,
-            &format!("\n{marker}"),
+            &inserted,
             EditGroup::Other,
             window,
             cx,
@@ -3230,8 +3347,7 @@ impl EditorView {
             let in_list = self
                 .blocks
                 .get(block_index)
-                .is_some_and(|b| b.kind == BlockKind::ListItem)
-                || lists::parse(slice.as_bytes()).is_some();
+                .is_some_and(|b| b.kind == BlockKind::ListItem);
             if !in_list {
                 return false;
             }
@@ -3297,27 +3413,71 @@ impl EditorView {
         let old_caret = self.caret;
         let old_anchor = self.anchor;
         let had_selection = old_anchor.is_some_and(|a| a != old_caret);
-        let mapped_caret = map_offset(old_caret);
-        let mapped_anchor = old_anchor.map(map_offset);
+        let mut mapped_caret = map_offset(old_caret);
+        let mut mapped_anchor = old_anchor.map(map_offset);
+        let mut apply_start = range_start;
+        let mut apply_end = range_end;
+        let mut apply_replacement = replacement;
+
+        if let Some(run) = lists::contiguous_list_run(text, range_start)
+            && range_start >= run.start
+            && range_end <= run.end
+            && text[run.clone()].split('\n').any(|line| {
+                lists::parse(line.trim_end_matches('\r').as_bytes())
+                    .is_some_and(|item| item.ordered)
+            })
+        {
+            let mut working = String::with_capacity(
+                (run.end - run.start)
+                    .saturating_sub(range_end - range_start)
+                    .saturating_add(apply_replacement.len())
+                    + 16,
+            );
+            working.push_str(&text[run.start..range_start]);
+            working.push_str(&apply_replacement);
+            working.push_str(&text[range_end..run.end]);
+            let local_anchor = range_start - run.start;
+            let mut offsets = vec![mapped_caret.saturating_sub(run.start)];
+            if let Some(anchor) = mapped_anchor {
+                offsets.push(anchor.saturating_sub(run.start));
+            }
+            if let Some(renumbered) =
+                lists::renumber_ordered_run(&working, local_anchor, true, &offsets)
+            {
+                let mut final_replacement =
+                    String::with_capacity(working.len() + renumbered.replacement.len());
+                final_replacement.push_str(&working[..renumbered.range.start]);
+                final_replacement.push_str(&renumbered.replacement);
+                final_replacement.push_str(&working[renumbered.range.end..]);
+                apply_start = run.start;
+                apply_end = run.end;
+                apply_replacement = final_replacement;
+                mapped_caret = run.start + renumbered.mapped_offsets[0];
+                if let Some(&mapped_a) = renumbered.mapped_offsets.get(1) {
+                    mapped_anchor = Some(run.start + mapped_a);
+                }
+            }
+        }
 
         self.replace_range(
-            range_start..range_end,
-            &replacement,
+            apply_start..apply_end,
+            &apply_replacement,
             EditGroup::Other,
             window,
             cx,
         );
-        self.caret = mapped_caret.min(self.buffer.len());
+        self.caret = boundary_at_or_before(self.buffer.text(), mapped_caret);
         self.anchor = if had_selection {
-            mapped_anchor.map(|a| a.min(self.buffer.len()))
+            mapped_anchor
+                .map(|a| boundary_at_or_before(self.buffer.text(), a))
+                .filter(|a| *a != self.caret)
         } else {
             None
         };
-        if let Some(a) = self.anchor
-            && a != self.caret
-        {
-            self.history.set_last_selection_after(Some((a, self.caret)));
-        }
+        self.history
+            .set_last_selection_before(Some((old_anchor.unwrap_or(old_caret), old_caret)));
+        self.history
+            .set_last_selection_after(Some((self.anchor.unwrap_or(self.caret), self.caret)));
         self.reveal_caret();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
@@ -3689,6 +3849,46 @@ impl EditorView {
         self.commit_composition(window, cx);
         // The buffer is LF; a paste from another app may carry CRLF.
         let text = text.replace("\r\n", "\n");
+        let sel_start = self.selection_start();
+        let sel_end = self.selection_end();
+        let url = text.trim();
+        if !self.reading
+            && sel_start < sel_end
+            && is_http_url(url)
+            && let Some(block) = self
+                .blocks
+                .get(block_index_for_offset(&self.blocks, sel_start))
+                .copied()
+            && !matches!(block.kind, BlockKind::Code | BlockKind::Frontmatter)
+            && sel_end <= block.end
+        {
+            let selected = &self.buffer.text()[sel_start..sel_end];
+            if !selected.contains('\n')
+                && !selected.trim().is_empty()
+                && !is_http_url(selected.trim())
+            {
+                let full = &self.buffer.text()[block.start..block.end];
+                let local_start = sel_start - block.start;
+                let local_end = sel_end - block.start;
+                let mut kinds = vec![InlineKind::Plain; full.len()];
+                inline_kinds(full, &mut kinds);
+                let in_inline_code = kinds[local_start..local_end].contains(&InlineKind::Code);
+                let in_existing_link = full.as_bytes().contains(&b'[')
+                    && inline::links(full).into_iter().any(|link| {
+                        let open = link.text_start.saturating_sub(1);
+                        link.next <= full.len()
+                            && link.text_start < link.text_end
+                            && kinds.get(open) == Some(&InlineKind::Marker)
+                            && local_start < link.next
+                            && local_end > open
+                    });
+                if !in_inline_code && !in_existing_link {
+                    let wrapped = format!("[{selected}]({url})");
+                    self.replace_range(sel_start..sel_end, &wrapped, EditGroup::Paste, window, cx);
+                    return;
+                }
+            }
+        }
         self.edit_selection_or(&text, EditGroup::Paste, window, cx);
     }
 
@@ -4093,6 +4293,32 @@ impl EditorView {
         );
     }
 
+    pub(crate) fn link_url_at(&self, offset: usize) -> Option<String> {
+        let block = self
+            .blocks
+            .get(block_index_for_offset(&self.blocks, offset))
+            .copied()?;
+        if matches!(block.kind, BlockKind::Code | BlockKind::Frontmatter) {
+            return None;
+        }
+        let full = &self.buffer.text()[block.start..block.end];
+        let local = offset.saturating_sub(block.start);
+        let link = inline::links(full)
+            .into_iter()
+            .find(|link| (link.text_start.saturating_sub(1)..link.next).contains(&local))?;
+        let mut kinds = vec![InlineKind::Plain; full.len()];
+        inline_kinds(full, &mut kinds);
+        let open_bracket = link.text_start.saturating_sub(1);
+        if link.next > full.len()
+            || link.text_start >= link.text_end
+            || kinds.get(open_bracket) != Some(&InlineKind::Marker)
+        {
+            return None;
+        }
+        let url = full[link.url_start..link.url_end].trim();
+        export::is_external_url(url).then(|| url.to_owned())
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -4143,24 +4369,10 @@ impl EditorView {
         };
         if event.click_count == 1
             && event.modifiers.secondary(cx)
-            && let Some(block) = self
-                .blocks
-                .get(block_index_for_offset(&self.blocks, offset))
-                .copied()
-            && block.kind != BlockKind::Code
+            && let Some(url) = self.link_url_at(offset)
         {
-            let full = &self.buffer.text()[block.start..block.end];
-            let local = offset.saturating_sub(block.start);
-            if let Some(link) = inline::links(full)
-                .into_iter()
-                .find(|link| (link.text_start.saturating_sub(1)..link.next).contains(&local))
-            {
-                let url = full[link.url_start..link.url_end].trim();
-                if export::is_external_url(url) {
-                    cx.open_url(url);
-                    return;
-                }
-            }
+            cx.open_url(&url);
+            return;
         }
 
         self.commit_composition(window, cx);

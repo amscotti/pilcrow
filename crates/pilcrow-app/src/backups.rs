@@ -6,7 +6,9 @@
 //! day of typing does not turn into thousands of files. This is not a sync
 //! service and never touches the note's own directory.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -16,6 +18,97 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const KEEP_HOURS: u64 = 24;
 const KEEP_DAYS: u64 = 14;
+
+/// Per-backup-directory locks serialize concurrent post-save backup writes for
+/// the same note so rapid saves cannot race `target.exists()` or `prune()`.
+static DIR_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct BackupJob {
+    root: PathBuf,
+    path: PathBuf,
+    snapshots: Vec<Arc<str>>,
+}
+
+struct DirQueue {
+    pending: VecDeque<BackupJob>,
+    running: bool,
+}
+
+/// Per-backup-directory FIFO queues preserve exact save order across rapid
+/// saves so an earlier save's backup cannot land after a later save's backup.
+static DIR_QUEUES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<DirQueue>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_for_dir(dir: &Path) -> Arc<Mutex<()>> {
+    let mut locks = DIR_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        locks
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn queue_for_dir(dir: &Path) -> Arc<Mutex<DirQueue>> {
+    let mut queues = DIR_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(queues.entry(dir.to_path_buf()).or_insert_with(|| {
+        Arc::new(Mutex::new(DirQueue {
+            pending: VecDeque::new(),
+            running: false,
+        }))
+    }))
+}
+
+/// Queue backup snapshots for `path` in strict FIFO order. Returns `Some(dir)`
+/// when no drain is currently running for that directory so the caller should
+/// spawn [`drain_queued`]; returns `None` when an active drain will pick them up.
+pub fn enqueue_snapshots(
+    root: PathBuf,
+    path: PathBuf,
+    snapshots: Vec<Arc<str>>,
+) -> Option<PathBuf> {
+    if snapshots.is_empty() {
+        return None;
+    }
+    let dir = note_dir(&root, &path);
+    let queue = queue_for_dir(&dir);
+    let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+    state.pending.push_back(BackupJob {
+        root,
+        path,
+        snapshots,
+    });
+    if state.running {
+        None
+    } else {
+        state.running = true;
+        Some(dir)
+    }
+}
+
+/// Drain every queued backup job for `dir` in strict FIFO order.
+pub fn drain_queued(dir: &Path) {
+    let queue = queue_for_dir(dir);
+    loop {
+        let next = {
+            let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+            match state.pending.pop_front() {
+                Some(job) => job,
+                None => {
+                    state.running = false;
+                    return;
+                }
+            }
+        };
+        for text in next.snapshots {
+            if !text.is_empty()
+                && let Err(error) = snapshot(&next.root, &next.path, text.as_bytes())
+            {
+                eprintln!("pilcrow: could not record a backup: {error:#}");
+            }
+        }
+    }
+}
 
 /// Save one version of `path` with the bytes that were just written.
 pub fn snapshot(root: &Path, path: &Path, bytes: &[u8]) -> Result<Option<PathBuf>> {
@@ -27,6 +120,8 @@ pub fn snapshot(root: &Path, path: &Path, bytes: &[u8]) -> Result<Option<PathBuf
 
 fn snapshot_at(root: &Path, path: &Path, bytes: &[u8], now_millis: u64) -> Result<Option<PathBuf>> {
     let directory = note_dir(root, path);
+    let dir_lock = lock_for_dir(&directory);
+    let _guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("could not create {}", directory.display()))?;
     let versions = versions_in(&directory);
@@ -40,10 +135,18 @@ fn snapshot_at(root: &Path, path: &Path, bytes: &[u8], now_millis: u64) -> Resul
     {
         return Ok(None);
     }
-    let mut stamp = now_millis;
+    let newest_stamp = versions
+        .first()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u64>().ok());
+    let mut stamp = match newest_stamp {
+        Some(newest) => now_millis.max(newest.saturating_add(1)),
+        None => now_millis,
+    };
     let mut target = directory.join(format!("{stamp}.md"));
     while target.exists() {
-        stamp += 1;
+        stamp = stamp.saturating_add(1);
         target = directory.join(format!("{stamp}.md"));
     }
     crate::file::write_atomic(&target, bytes)
@@ -318,5 +421,72 @@ mod tests {
                 .iter()
                 .any(|p| std::fs::read(p).unwrap() == b"old-daily")
         );
+    }
+
+    #[test]
+    fn concurrent_snapshots_for_same_note_serialize_without_collisions() {
+        let dir = TempDir::new();
+        let note = dir.0.join("concurrent.md");
+        let root = Arc::new(dir.0.clone());
+        let note_arc = Arc::new(note.clone());
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let root = Arc::clone(&root);
+            let note = Arc::clone(&note_arc);
+            handles.push(std::thread::spawn(move || {
+                // Every thread uses the same timestamp so without per-note
+                // locking they would race `target.exists()` and overwrite one
+                // another.
+                snapshot_at(&root, &note, format!("version-{i}").as_bytes(), 50_000)
+                    .expect("serialized snapshot")
+            }));
+        }
+        let paths: Vec<PathBuf> = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("join"))
+            .collect();
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(
+            unique.len(),
+            8,
+            "all 8 concurrent snapshots must get distinct target paths: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn queued_snapshots_preserve_fifo_order_across_rapid_saves() {
+        let dir = TempDir::new();
+        let note = dir.0.join("fifo.md");
+        // Rapid consecutive saves enqueue `[v0, v1]`, `[v1, v2]`, `[v2, v3]`.
+        let trigger = enqueue_snapshots(
+            dir.0.clone(),
+            note.clone(),
+            vec![Arc::from("v0"), Arc::from("v1")],
+        )
+        .expect("first enqueue starts drain");
+        assert!(
+            enqueue_snapshots(
+                dir.0.clone(),
+                note.clone(),
+                vec![Arc::from("v1"), Arc::from("v2")],
+            )
+            .is_none(),
+            "second enqueue joins active queue"
+        );
+        assert!(
+            enqueue_snapshots(
+                dir.0.clone(),
+                note.clone(),
+                vec![Arc::from("v2"), Arc::from("v3")],
+            )
+            .is_none(),
+            "third enqueue joins active queue"
+        );
+        drain_queued(&trigger);
+
+        let kept = versions(&dir.0, &note);
+        assert!(!kept.is_empty());
+        let newest = std::fs::read_to_string(&kept[0]).expect("read newest");
+        assert_eq!(newest, "v3", "newest backup must be the final save v3");
     }
 }
