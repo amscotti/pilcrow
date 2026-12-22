@@ -168,6 +168,15 @@ impl History {
         self.trim();
     }
 
+    /// Update the pre-edit placement recorded for the newest undo step.
+    /// Whole-run replacements (like ordered-list renumbering) call this so
+    /// undo restores the original caret instead of jumping to `edit.start + removed.len()`.
+    pub fn set_last_selection_before(&mut self, selection: Option<(usize, usize)>) {
+        if let Some(edit) = self.undo.back_mut() {
+            edit.selection_before = selection;
+        }
+    }
+
     /// Update the placement recorded for the newest undo step. Handlers that
     /// choose a selection after applying an edit (formatting, task toggles)
     /// call this so redo lands in the same place as the first application.
@@ -353,7 +362,12 @@ fn applied_for(edit: &Edit, buffer: &Buffer, side: Side) -> Applied {
         Side::After => (edit.selection_after, edit.start + edit.inserted.len()),
     };
     let (anchor, caret) = match recorded {
-        Some((anchor, caret)) => (Some(clamp(buffer, anchor)), clamp(buffer, caret)),
+        Some((anchor, caret)) => {
+            let anchor = clamp(buffer, anchor);
+            let caret = clamp(buffer, caret);
+            let anchor = (anchor != caret).then_some(anchor);
+            (anchor, caret)
+        }
         None => (None, clamp(buffer, fallback)),
     };
     let inserted_len = match side {
@@ -956,5 +970,32 @@ mod tests {
         assert!(!history.can_undo());
         assert!(!history.can_redo());
         assert_eq!(history.bytes(), 0);
+    }
+
+    #[test]
+    fn collapsed_recorded_selections_restore_without_degenerate_anchor() {
+        let mut history = History::new();
+        let mut buffer = Buffer::new("1. one\n2. two\n3. three");
+
+        let len = buffer.len();
+        apply(
+            &mut history,
+            &mut buffer,
+            0..len,
+            "1. one\n2. \n3. two\n4. three",
+            Group::Other,
+            0,
+            None,
+        );
+        history.set_last_selection_before(Some((6, 6)));
+        history.set_last_selection_after(Some((10, 10)));
+
+        let undone = history.undo(&mut buffer).expect("undo");
+        assert_eq!(undone.caret, 6);
+        assert_eq!(undone.anchor, None);
+
+        let redone = history.redo(&mut buffer).expect("redo");
+        assert_eq!(redone.caret, 10);
+        assert_eq!(redone.anchor, None);
     }
 }

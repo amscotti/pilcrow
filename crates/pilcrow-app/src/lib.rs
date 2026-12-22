@@ -673,6 +673,7 @@ impl NoteWindow {
             self.conflict = false;
             self.conflict_disk = None;
             self.conflict_revision = None;
+            self.error = None;
         }
         self.autosave_failed_revision = None;
         self.autosave_revision = None;
@@ -895,28 +896,20 @@ impl NoteWindow {
                 if !adopt_conflict {
                     let root = app_data_root(cx);
                     let backup_path = path.clone();
-                    let previous = (!adopting).then(|| Arc::clone(&self.saved_text));
-                    let backup_text = snapshot.clone();
-                    let guard = SaveGuard::begin();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _guard = guard;
-                            if let Some(previous) = previous
-                                && !previous.is_empty()
-                                && previous != backup_text
-                                && let Err(error) =
-                                    backups::snapshot(&root, &backup_path, previous.as_bytes())
-                            {
-                                eprintln!("pilcrow: could not record a backup: {error:#}");
-                            }
-                            if !backup_text.is_empty()
-                                && let Err(error) =
-                                    backups::snapshot(&root, &backup_path, backup_text.as_bytes())
-                            {
-                                eprintln!("pilcrow: could not record a backup: {error:#}");
-                            }
-                        })
-                        .detach();
+                    let mut snapshots = Vec::with_capacity(2);
+                    if !adopting && !self.saved_text.is_empty() && self.saved_text != snapshot {
+                        snapshots.push(Arc::clone(&self.saved_text));
+                    }
+                    if !snapshot.is_empty() {
+                        snapshots.push(Arc::clone(&snapshot));
+                    }
+                    if let Some(dir) = backups::enqueue_snapshots(root, backup_path, snapshots) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                backups::drain_queued(&dir);
+                            })
+                            .detach();
+                    }
                     if self.path.as_deref() == Some(path.as_path()) {
                         self.disk = Some(disk);
                         // A request queued while this write was in flight carries
@@ -1406,6 +1399,7 @@ impl NoteWindow {
             self.conflict = false;
             self.conflict_disk = None;
             self.conflict_revision = None;
+            self.error = None;
             self.queue_save(cx, SaveRequest::new(path, self.disk));
             self.pump_saves(cx);
             cx.notify();
@@ -1639,9 +1633,20 @@ impl NoteWindow {
     fn suggested_save_name(&self, cx: &App) -> String {
         let cleaned = sanitize_filename_stem(&self.title(cx));
         if cleaned.is_empty() {
-            "Untitled.md".to_owned()
-        } else if cleaned.ends_with(".md") || cleaned.ends_with(".markdown") {
-            cleaned
+            return "Untitled.md".to_owned();
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(suffix_len) = lower
+            .ends_with(".md")
+            .then_some(3)
+            .or_else(|| lower.ends_with(".markdown").then_some(9))
+        {
+            let stem = &cleaned[..cleaned.len() - suffix_len];
+            if stem.trim_matches(['.', ' ']).is_empty() {
+                "Untitled.md".to_owned()
+            } else {
+                cleaned
+            }
         } else {
             format!("{cleaned}.md")
         }
@@ -2589,6 +2594,36 @@ fn footer_stats_label(stats: pilcrow_core::Stats, session_start_words: usize) ->
     }
 }
 
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitize a proposed filename stem across macOS, Linux, and Windows.
 fn sanitize_filename_stem(raw: &str) -> String {
     let cleaned: String = raw
@@ -2599,17 +2634,25 @@ fn sanitize_filename_stem(raw: &str) -> String {
             other => other,
         })
         .collect();
-    cleaned
-        .trim()
-        .trim_end_matches(['.', ' '])
-        .trim()
-        .to_owned()
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_windows_reserved_name(trimmed) {
+        if let Some((base, rest)) = trimmed.split_once('.') {
+            format!("{base}-note.{rest}")
+        } else {
+            format!("{trimmed}-note")
+        }
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// A filesystem-safe name for export and Save As.
 fn safe_file_stem(title: &str) -> String {
     let stem = sanitize_filename_stem(title);
-    if stem.is_empty() {
+    if stem.trim_matches(['.', ' ']).is_empty() {
         "note".to_owned()
     } else {
         stem

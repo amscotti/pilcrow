@@ -3201,15 +3201,21 @@ impl EditorView {
         if block.kind == BlockKind::Quote {
             if let Some((marker_end, continuation)) = lists::quote_prefix(body) {
                 if body[marker_end..].trim_matches([' ', '\t']).is_empty() {
-                    // Enter on an empty quote line exits the blockquote cleanly:
-                    // when following another quote line at EOF, leave a blank
-                    // line so the next typed character starts a fresh paragraph
-                    // instead of a lazy quote continuation.
-                    let replacement = if line_start > block.start && line_end == text.len() {
+                    // Enter on an empty quote line exits the blockquote cleanly.
+                    // Whenever a preceding quote line exists in this block,
+                    // ensure a blank line separates it from the caret's line so
+                    // typing starts a fresh paragraph at x=0 instead of merging
+                    // as a lazy quote continuation.
+                    let after = &text[line_end..];
+                    let has_prev_quote = line_start > block.start;
+                    let already_separated =
+                        has_prev_quote && (after == "\n" || after.starts_with("\n\n"));
+                    let replacement = if has_prev_quote && !already_separated {
                         "\n"
                     } else {
                         ""
                     };
+                    let old_caret = self.caret;
                     self.replace_range(
                         line_start..line_end,
                         replacement,
@@ -3217,6 +3223,17 @@ impl EditorView {
                         window,
                         cx,
                     );
+                    if already_separated {
+                        self.caret = boundary_at_or_before(self.buffer.text(), line_start + 1);
+                        self.anchor = None;
+                        self.history
+                            .set_last_selection_before(Some((old_caret, old_caret)));
+                        self.history
+                            .set_last_selection_after(Some((self.caret, self.caret)));
+                        self.reveal_caret();
+                        window.notify_text_selection_changed(&self.focus_handle);
+                        cx.notify();
+                    }
                 } else {
                     self.replace_range(
                         self.caret..self.caret,
@@ -3267,6 +3284,7 @@ impl EditorView {
                 final_replacement.push_str(&renumbered.replacement);
                 final_replacement.push_str(&working[renumbered.range.end..]);
                 let target_caret = run.start + renumbered.mapped_offsets[0];
+                let old_caret = self.caret;
                 self.replace_range(
                     run.start..run.end,
                     &final_replacement,
@@ -3276,6 +3294,8 @@ impl EditorView {
                 );
                 self.caret = boundary_at_or_before(self.buffer.text(), target_caret);
                 self.anchor = None;
+                self.history
+                    .set_last_selection_before(Some((old_caret, old_caret)));
                 self.history
                     .set_last_selection_after(Some((self.caret, self.caret)));
                 self.reveal_caret();
@@ -3327,8 +3347,7 @@ impl EditorView {
             let in_list = self
                 .blocks
                 .get(block_index)
-                .is_some_and(|b| b.kind == BlockKind::ListItem)
-                || lists::parse(slice.as_bytes()).is_some();
+                .is_some_and(|b| b.kind == BlockKind::ListItem);
             if !in_list {
                 return false;
             }
@@ -3403,6 +3422,10 @@ impl EditorView {
         if let Some(run) = lists::contiguous_list_run(text, range_start)
             && range_start >= run.start
             && range_end <= run.end
+            && text[run.clone()].split('\n').any(|line| {
+                lists::parse(line.trim_end_matches('\r').as_bytes())
+                    .is_some_and(|item| item.ordered)
+            })
         {
             let mut working = String::with_capacity(
                 (run.end - run.start)
@@ -3451,6 +3474,8 @@ impl EditorView {
         } else {
             None
         };
+        self.history
+            .set_last_selection_before(Some((old_anchor.unwrap_or(old_caret), old_caret)));
         self.history
             .set_last_selection_after(Some((self.anchor.unwrap_or(self.caret), self.caret)));
         self.reveal_caret();
@@ -3830,19 +3855,38 @@ impl EditorView {
         if !self.reading
             && sel_start < sel_end
             && is_http_url(url)
-            && self
+            && let Some(block) = self
                 .blocks
                 .get(block_index_for_offset(&self.blocks, sel_start))
-                .is_none_or(|b| !matches!(b.kind, BlockKind::Code | BlockKind::Frontmatter))
+                .copied()
+            && !matches!(block.kind, BlockKind::Code | BlockKind::Frontmatter)
+            && sel_end <= block.end
         {
             let selected = &self.buffer.text()[sel_start..sel_end];
             if !selected.contains('\n')
                 && !selected.trim().is_empty()
                 && !is_http_url(selected.trim())
             {
-                let wrapped = format!("[{selected}]({url})");
-                self.replace_range(sel_start..sel_end, &wrapped, EditGroup::Paste, window, cx);
-                return;
+                let full = &self.buffer.text()[block.start..block.end];
+                let local_start = sel_start - block.start;
+                let local_end = sel_end - block.start;
+                let mut kinds = vec![InlineKind::Plain; full.len()];
+                inline_kinds(full, &mut kinds);
+                let in_inline_code = kinds[local_start..local_end].contains(&InlineKind::Code);
+                let in_existing_link = full.as_bytes().contains(&b'[')
+                    && inline::links(full).into_iter().any(|link| {
+                        let open = link.text_start.saturating_sub(1);
+                        link.next <= full.len()
+                            && link.text_start < link.text_end
+                            && kinds.get(open) == Some(&InlineKind::Marker)
+                            && local_start < link.next
+                            && local_end > open
+                    });
+                if !in_inline_code && !in_existing_link {
+                    let wrapped = format!("[{selected}]({url})");
+                    self.replace_range(sel_start..sel_end, &wrapped, EditGroup::Paste, window, cx);
+                    return;
+                }
             }
         }
         self.edit_selection_or(&text, EditGroup::Paste, window, cx);
@@ -4254,7 +4298,7 @@ impl EditorView {
             .blocks
             .get(block_index_for_offset(&self.blocks, offset))
             .copied()?;
-        if block.kind == BlockKind::Code {
+        if matches!(block.kind, BlockKind::Code | BlockKind::Frontmatter) {
             return None;
         }
         let full = &self.buffer.text()[block.start..block.end];
@@ -4265,7 +4309,10 @@ impl EditorView {
         let mut kinds = vec![InlineKind::Plain; full.len()];
         inline_kinds(full, &mut kinds);
         let open_bracket = link.text_start.saturating_sub(1);
-        if kinds.get(open_bracket) == Some(&InlineKind::Code) {
+        if link.next > full.len()
+            || link.text_start >= link.text_end
+            || kinds.get(open_bracket) != Some(&InlineKind::Marker)
+        {
             return None;
         }
         let url = full[link.url_start..link.url_end].trim();

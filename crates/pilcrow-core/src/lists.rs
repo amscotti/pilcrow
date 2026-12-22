@@ -158,63 +158,100 @@ fn is_fence_delimiter(line: &[u8]) -> bool {
     trimmed.starts_with(b"```") || trimmed.starts_with(b"~~~")
 }
 
+fn line_bounds(bytes: &[u8], offset: usize) -> (usize, usize) {
+    let start = bytes[..offset]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let end = bytes[offset..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |i| offset + i);
+    (start, end)
+}
+
+fn prev_line_bounds(bytes: &[u8], line_start: usize) -> Option<(usize, usize)> {
+    if line_start == 0 {
+        return None;
+    }
+    let end = line_start - 1;
+    let start = bytes[..end]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    Some((start, end))
+}
+
+fn next_line_bounds(bytes: &[u8], line_end: usize) -> Option<(usize, usize)> {
+    if line_end >= bytes.len() {
+        return None;
+    }
+    let start = line_end + 1;
+    let end = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |i| start + i);
+    Some((start, end))
+}
+
+fn is_list_or_cont_bytes(line: &[u8]) -> bool {
+    let raw = line.strip_suffix(b"\r").unwrap_or(line);
+    if raw.iter().all(|&b| space(b)) || is_fence_delimiter(raw) {
+        return false;
+    }
+    parse(raw).is_some() || indent_cols(raw) >= 2
+}
+
 /// Byte span of the contiguous list run containing `anchor_offset` (lines of
 /// list items and indented continuation lines, bounded by blank lines, fences,
-/// or unindented non-list lines).
+/// or unindented non-list lines). Walks outward from `anchor_offset` in
+/// O(run_len) time with no full-document scan or allocation.
 pub fn contiguous_list_run(text: &str, anchor_offset: usize) -> Option<std::ops::Range<usize>> {
     if text.is_empty() {
         return None;
     }
+    let bytes = text.as_bytes();
     let clamped = crate::buffer::boundary_at_or_before(text, anchor_offset.min(text.len()));
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0;
-    for (idx, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            lines.push((start, idx));
-            start = idx + 1;
-        }
-    }
-    lines.push((start, text.len()));
+    let (anchor_start, anchor_end) = line_bounds(bytes, clamped);
 
-    let anchor_line = lines
-        .iter()
-        .position(|&(s, e)| clamped >= s && clamped <= e)?;
-
-    let is_list_or_cont = |idx: usize| -> bool {
-        let (s, e) = lines[idx];
-        let raw = text[s..e].trim_end_matches('\r').as_bytes();
-        if raw.iter().all(|&b| space(b)) || is_fence_delimiter(raw) {
-            return false;
-        }
-        parse(raw).is_some() || indent_cols(raw) >= 2
-    };
-
-    if !is_list_or_cont(anchor_line) {
+    if !is_list_or_cont_bytes(&bytes[anchor_start..anchor_end]) {
         return None;
     }
 
-    let mut first = anchor_line;
-    while first > 0 && is_list_or_cont(first - 1) {
-        first -= 1;
+    let mut first_start = anchor_start;
+    let mut first_end = anchor_end;
+    while let Some((ps, pe)) = prev_line_bounds(bytes, first_start) {
+        if !is_list_or_cont_bytes(&bytes[ps..pe]) {
+            break;
+        }
+        first_start = ps;
+        first_end = pe;
     }
+
     // Trim any leading non-list indented lines before the first actual list item.
-    while first <= anchor_line {
-        let (s, e) = lines[first];
-        let raw = text[s..e].trim_end_matches('\r').as_bytes();
+    loop {
+        let raw = bytes[first_start..first_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&bytes[first_start..first_end]);
         if parse(raw).is_some() {
             break;
         }
-        first += 1;
-    }
-    if first > anchor_line {
-        return None;
+        if first_start >= anchor_start {
+            return None;
+        }
+        let (ns, ne) = next_line_bounds(bytes, first_end)?;
+        first_start = ns;
+        first_end = ne;
     }
 
-    let mut last = anchor_line;
-    while last + 1 < lines.len() && is_list_or_cont(last + 1) {
-        last += 1;
+    let mut last_end = anchor_end;
+    while let Some((ns, ne)) = next_line_bounds(bytes, last_end) {
+        if !is_list_or_cont_bytes(&bytes[ns..ne]) {
+            break;
+        }
+        last_end = ne;
     }
-    Some(lines[first].0..lines[last].1)
+    Some(first_start..last_end)
 }
 
 /// Result of renumbering the contiguous ordered-list run around an edit.
@@ -323,7 +360,7 @@ pub fn renumber_ordered_run(
             for &(start, end, ref rep) in &edits {
                 if pos < start {
                     break;
-                } else if pos <= end {
+                } else if pos < end {
                     let within = (pos - start).min(rep.len());
                     return (start as isize + delta + within as isize).max(0) as usize;
                 } else {
@@ -423,17 +460,43 @@ mod tests {
         let edit = renumber_ordered_run(outdented, 8, true, &[8]).expect("renumber");
         assert_eq!(edit.replacement, "1. one\n2. two\n  1. three\n3. four");
 
-        // Digit width change (9. -> 10.) shifts caret accurately.
+        // Digit width change (9. -> 10.) shifts caret accurately, including
+        // when the caret sits right after the digits (`9|. b` -> `10|. b`).
         let wide = "9. a\n9. b";
+        let at_digit_start = "9. a\n".len();
+        let after_digits = "9. a\n9".len();
         let caret = wide.len(); // end of "9. b"
-        let edit = renumber_ordered_run(wide, 6, false, &[caret]).expect("renumber");
+        let edit = renumber_ordered_run(wide, 6, false, &[at_digit_start, after_digits, caret])
+            .expect("renumber");
         assert_eq!(edit.replacement, "9. a\n10. b");
-        assert_eq!(edit.mapped_offsets, vec![caret + 1]);
+        assert_eq!(
+            edit.mapped_offsets,
+            vec![at_digit_start, after_digits + 1, caret + 1]
+        );
+
+        // Digit width shrink (10. -> 9.) maps start, interior, and after-digits.
+        let shrink = "8. a\n10. b";
+        let start_d = "8. a\n".len();
+        let mid_d = start_d + 1;
+        let end_d = start_d + 2;
+        let edit =
+            renumber_ordered_run(shrink, start_d, false, &[start_d, mid_d, end_d]).expect("shrink");
+        assert_eq!(edit.replacement, "8. a\n9. b");
+        assert_eq!(edit.mapped_offsets, vec![start_d, start_d + 1, end_d - 1]);
 
         // Stops at blank lines and leaves separate lists untouched.
         let separate = "1. a\n1. b\n\n9. untouched\n9. untouched";
         let edit = renumber_ordered_run(separate, 0, false, &[]).expect("renumber");
         assert_eq!(edit.range, 0.."1. a\n1. b".len());
         assert_eq!(edit.replacement, "1. a\n2. b");
+
+        // Leading indented non-list lines before the first list item are trimmed;
+        // pure indented prose with no list item returns None.
+        assert_eq!(contiguous_list_run("  indented\n  still indented", 4), None);
+        let with_leading_indent = "  indented\n1. a\n2. b";
+        assert_eq!(
+            contiguous_list_run(with_leading_indent, 12),
+            Some("  indented\n".len()..with_leading_indent.len())
+        );
     }
 }

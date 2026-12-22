@@ -117,6 +117,7 @@ pub(crate) struct VersionsModalState {
     pub(crate) generation: u64,
     pub(crate) selection_generation: u64,
     pub(crate) note_title: String,
+    pub(crate) current_text: Arc<str>,
     pub(crate) has_path: bool,
     pub(crate) loading: bool,
     pub(crate) entries: Vec<VersionEntry>,
@@ -282,11 +283,21 @@ fn truncate_display_line(line: &str) -> String {
     out
 }
 
+fn split_diff_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect()
+    }
+}
+
 /// Lightweight line-level diff comparing `snapshot` (old) to `current` (new),
 /// with exact LCS for normal edits and an O(N) fallback for huge rewrites.
 pub(crate) fn compute_line_diff(snapshot: &str, current: &str) -> VersionDiff {
-    let old_lines: Vec<&str> = snapshot.lines().collect();
-    let new_lines: Vec<&str> = current.lines().collect();
+    let old_lines = split_diff_lines(snapshot);
+    let new_lines = split_diff_lines(current);
 
     let mut prefix = 0;
     while prefix < old_lines.len()
@@ -636,6 +647,7 @@ impl NoteWindow {
                 generation,
                 selection_generation: 0,
                 note_title,
+                current_text: Arc::from(""),
                 has_path: false,
                 loading: false,
                 entries: Vec::new(),
@@ -650,11 +662,13 @@ impl NoteWindow {
             return;
         };
         let root = app_data_root(cx);
+        let current_text: Arc<str> = Arc::from(self.editor.read(cx).text());
         window.focus(&focus_handle, cx);
         self.versions_modal = Some(VersionsModalState {
             generation,
             selection_generation: 0,
             note_title,
+            current_text,
             has_path: true,
             loading: true,
             entries: Vec::new(),
@@ -716,7 +730,7 @@ impl NoteWindow {
         modal.loading_selected = true;
         modal.loaded = None;
         modal.selected_error = None;
-        let current_text = self.editor.read(cx).text().to_owned();
+        let current_text = Arc::clone(&modal.current_text);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -748,20 +762,20 @@ impl NoteWindow {
     }
 
     pub(crate) fn restore_selected_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let preview = self.versions_modal.as_ref().and_then(|modal| {
+        let Some(text) = self.versions_modal.as_ref().and_then(|modal| {
             modal
                 .loaded
                 .as_ref()
                 .filter(|loaded| loaded.index == modal.selected)
                 .map(|loaded| Arc::clone(&loaded.text))
-        });
+        }) else {
+            return;
+        };
         self.versions_modal = None;
         self.focus_editor(window, cx);
-        if let Some(text) = preview {
-            self.editor.update(cx, |editor, cx| {
-                editor.replace_document_undoable(&text, window, cx);
-            });
-        }
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_document_undoable(&text, window, cx);
+        });
         cx.notify();
     }
 
