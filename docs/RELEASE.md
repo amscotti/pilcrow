@@ -65,7 +65,7 @@ ditto -c -k --sequesterRsrc --keepParent \
 If a downloaded artifact is quarantined:
 
 ```sh
-xattr -d com.apple.quarantine Pilcrow.app
+xattr -dr com.apple.quarantine Pilcrow.app
 ```
 
 This is expected for an unsigned build; document it in the release notes. No
