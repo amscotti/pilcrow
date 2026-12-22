@@ -81,10 +81,23 @@ fn sanitize_width(width: f32) -> f32 {
     }
 }
 
+fn hash_kinds(kinds: &[InlineKind]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &kind in kinds {
+        hash ^= kind as u8 as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// The laid-out page, built forward in budgeted steps.
 pub struct Layout {
     /// Every placed line, sorted by y.
     lines: Vec<Placed>,
+    /// Parallel inline-kind hash per placed line, so line-level rewrap can
+    /// detect when an inline delimiter edit on line N changes font metrics on
+    /// kept upstream lines 0..N-1.
+    line_kinds: Vec<u64>,
     /// Top of each block *before* its leading gap, so truncation can resume at
     /// the point the block began rather than after its space.
     block_y: Vec<f32>,
@@ -159,6 +172,7 @@ impl Layout {
         };
         Self {
             lines: Vec::with_capacity(blocks.len().saturating_mul(4)),
+            line_kinds: Vec::with_capacity(blocks.len().saturating_mul(4)),
             block_y: vec![0.0; blocks.len()],
             total: 0.0,
             width,
@@ -239,6 +253,7 @@ impl Layout {
                     h: 1.0,
                     rule: true,
                 });
+                self.line_kinds.push(0);
                 y += 1.0 + look.gap;
                 continue;
             }
@@ -310,6 +325,7 @@ impl Layout {
                         h,
                         rule: false,
                     });
+                    self.line_kinds.push(0);
                     y += h;
                 }
                 y += look.gap;
@@ -356,15 +372,19 @@ impl Layout {
                             } else {
                                 look.indent + quote_hang
                             };
+                            let start = sub_start + line.start;
+                            let end = sub_start + line.end;
                             self.lines.push(Placed {
                                 block: to_u32(bi),
-                                start: to_u32(sub_start + line.start),
-                                end: to_u32(sub_start + line.end),
+                                start: to_u32(start),
+                                end: to_u32(end),
                                 x,
                                 y,
                                 h,
                                 rule: false,
                             });
+                            self.line_kinds
+                                .push(hash_kinds(&self.kinds_buf[start..end]));
                             y += h;
                         }
                     } else {
@@ -379,15 +399,19 @@ impl Layout {
                             &mut self.scratch,
                         );
                         for line in &self.scratch {
+                            let start = sub_start + line.start;
+                            let end = sub_start + line.end;
                             self.lines.push(Placed {
                                 block: to_u32(bi),
-                                start: to_u32(sub_start + line.start),
-                                end: to_u32(sub_start + line.end),
+                                start: to_u32(start),
+                                end: to_u32(end),
                                 x: look.indent + last_quote_hang,
                                 y,
                                 h,
                                 rule: false,
                             });
+                            self.line_kinds
+                                .push(hash_kinds(&self.kinds_buf[start..end]));
                             y += h;
                         }
                     }
@@ -434,15 +458,19 @@ impl Layout {
                         } else {
                             look.indent + list_hang
                         };
+                        let start = sub_start + line.start;
+                        let end = sub_start + line.end;
                         self.lines.push(Placed {
                             block: to_u32(bi),
-                            start: to_u32(sub_start + line.start),
-                            end: to_u32(sub_start + line.end),
+                            start: to_u32(start),
+                            end: to_u32(end),
                             x,
                             y,
                             h,
                             rule: false,
                         });
+                        self.line_kinds
+                            .push(hash_kinds(&self.kinds_buf[start..end]));
                         y += h;
                     }
                     let Some(nl_at) = nl else {
@@ -484,6 +512,8 @@ impl Layout {
                     h,
                     rule: false,
                 });
+                self.line_kinds
+                    .push(hash_kinds(&self.kinds_buf[line.start..line.end]));
                 y += h;
             }
             y += look.gap;
@@ -553,11 +583,13 @@ impl Layout {
         // beyond `next_block` were never placed, so dropping "from them"
         // drops nothing and the build simply continues.
         let from = block.min(self.next_block);
-        let mut keep = self.lines.len();
+        let old_len = self.lines.len();
+        let mut keep = old_len;
         while keep > 0 && self.lines[keep - 1].block as usize >= from {
             keep -= 1;
         }
         self.lines.truncate(keep);
+        self.line_kinds.truncate(keep);
         // The resume height is the bottom of what is still laid out. A block
         // at or past `next_block` has a placeholder in `block_y` (zero, or the
         // pre-grow total), not a laid-out position: resuming from it overlaid
@@ -571,7 +603,7 @@ impl Layout {
             self.window_start = from;
             self.seed_pending = true;
             self.total = 0.0;
-        } else if from < self.next_block {
+        } else if from < self.next_block || keep < old_len {
             self.total = self.block_y.get(from).copied().unwrap_or(self.total);
         }
         self.next_block = from;
@@ -619,6 +651,7 @@ impl Layout {
                 }
             })?;
         self.lines.truncate(keep);
+        self.line_kinds.truncate(keep);
         self.total = if keep > first {
             let last = self.lines[keep - 1];
             last.y + last.h
@@ -643,6 +676,9 @@ impl Layout {
         block: usize,
         from: usize,
     ) -> bool {
+        if block != self.next_block {
+            return false;
+        }
         let Some(b) = blocks.get(block).copied() else {
             return false;
         };
@@ -661,8 +697,10 @@ impl Layout {
             .iter()
             .take_while(|line| line.block as usize == block)
             .count();
+        if (from > 0 && kept == 0) || from > segment.len() || !segment.is_char_boundary(from) {
+            return false;
+        }
         let look = style::look_scaled(b, self.scale);
-        let from = from.min(segment.len());
         let face = MeasureStyle {
             size: look.size,
             bold: look.bold,
@@ -687,6 +725,19 @@ impl Layout {
 
         self.kinds_buf.resize(segment.len(), InlineKind::Plain);
         inline::kinds(segment, &mut self.kinds_buf);
+        for (placed, &expected_hash) in self.lines[first..first + kept]
+            .iter()
+            .zip(&self.line_kinds[first..first + kept])
+        {
+            let start = placed.start as usize;
+            let end = placed.end as usize;
+            if start > end
+                || end > self.kinds_buf.len()
+                || hash_kinds(&self.kinds_buf[start..end]) != expected_hash
+            {
+                return false;
+            }
+        }
         wrap::wrap_into_from(
             m,
             &segment[from..],
@@ -714,15 +765,19 @@ impl Layout {
             } else {
                 look.indent
             };
+            let start = from + line.start;
+            let end = from + line.end;
             self.lines.push(Placed {
                 block: to_u32(block),
-                start: to_u32(from + line.start),
-                end: to_u32(from + line.end),
+                start: to_u32(start),
+                end: to_u32(end),
                 x,
                 y,
                 h,
                 rule: false,
             });
+            self.line_kinds
+                .push(hash_kinds(&self.kinds_buf[start..end]));
             y += h;
         }
         y += look.gap;
@@ -1040,6 +1095,7 @@ impl Layout {
         }
         let seed = self.estimated_block_top(blocks, m, block);
         self.lines.clear();
+        self.line_kinds.clear();
         self.total = seed;
         self.window_start = block;
         self.next_block = block;
@@ -2326,5 +2382,108 @@ mod tests {
         assert_eq!(super::quote_prefix_len(b"  >\ttext"), 4);
         assert_eq!(super::quote_prefix_len(b"> text"), 2);
         assert_eq!(super::quote_prefix_len(b"plain"), 0);
+    }
+
+    #[test]
+    fn rewrap_block_from_rejects_mismatched_next_block_or_missing_prefix() {
+        let text = "# First\n\nSecond paragraph that wraps across several visual lines cleanly";
+        let blocks = scan(text);
+        let target = blocks
+            .iter()
+            .position(|b| b.kind == crate::BlockKind::Paragraph)
+            .expect("paragraph");
+        assert!(target > 0);
+
+        // Fresh empty layout (`next_block == 0`) must refuse rewrapping a later
+        // block rather than dropping blocks 0..target and bytes 0..from.
+        let mut fresh = Layout::begin(&blocks, 140.0);
+        assert!(!fresh.rewrap_block_from(text, &blocks, &FakeMeasurer::default(), target, 12));
+        assert_eq!(fresh.next_block(), 0);
+        assert!(fresh.lines().is_empty());
+
+        // Even when `next_block == 0`, a non-zero `from` with no kept prefix lines
+        // must be rejected so bytes 0..from cannot be dropped.
+        assert!(!fresh.rewrap_block_from(text, &blocks, &FakeMeasurer::default(), 0, 2));
+        assert_eq!(fresh.next_block(), 0);
+        assert!(fresh.lines().is_empty());
+    }
+
+    #[test]
+    fn rewrap_block_from_bails_when_inline_delimiter_changes_upstream_kinds() {
+        // Bold/mono are wider than plain in this measurer, mirroring real fonts.
+        struct StyledMeasurer;
+        impl Measurer for StyledMeasurer {
+            fn width(&self, text: &str, style: MeasureStyle) -> f32 {
+                let per_char = if style.mono {
+                    14.0
+                } else if style.bold {
+                    13.0
+                } else {
+                    10.0
+                };
+                text.chars().count() as f32 * per_char
+            }
+        }
+
+        let m = StyledMeasurer;
+        let width = 120.0;
+        let mut text = "# Title\n\n`alpha beta gamma delta epsilon zeta eta theta iota".to_owned();
+        let blocks = scan(&text);
+        let para = blocks
+            .iter()
+            .position(|b| b.kind == crate::BlockKind::Paragraph)
+            .expect("paragraph");
+        let mut layout = Layout::begin(&blocks, width);
+        layout.extend(&text, &blocks, &m, 0);
+        let para_lines: Vec<Placed> = layout
+            .lines()
+            .iter()
+            .copied()
+            .filter(|l| l.block as usize == para)
+            .collect();
+        assert!(para_lines.len() >= 3, "need 3+ visual lines");
+
+        // Closing the backtick on visual line >= 2 flips lines 0..N-1 from Plain
+        // to wider Code. Line-level rewrap must bail so the caller rewraps the
+        // whole block, matching a fresh layout with no vertical gap drift.
+        let edit_offset = text.len() - blocks[para].start;
+        text.push('`');
+        let new_blocks = scan(&text);
+        let from = layout
+            .truncate_block_from_offset(para, edit_offset)
+            .expect("rewrap offset");
+        assert!(from > 0, "edit on line 2+ should keep line 0");
+        assert!(
+            !layout.rewrap_block_from(&text, &new_blocks, &m, para, from),
+            "closing backtick changes upstream kinds and must fall back to whole-block rewrap"
+        );
+        layout.truncate_from(para);
+        layout.extend(&text, &new_blocks, &m, 0);
+
+        let mut fresh = Layout::begin(&new_blocks, width);
+        fresh.extend(&text, &new_blocks, &m, 0);
+        assert_eq!(layout.lines(), fresh.lines());
+        assert!(close(layout.total(), fresh.total()));
+
+        // Deleting that closing backtick flips upstream lines back from Code to
+        // Plain; incremental rewrap must bail again and stay equal to fresh.
+        let del_offset = text.len() - 1 - new_blocks[para].start;
+        text.pop();
+        let reverted_blocks = scan(&text);
+        let from = layout
+            .truncate_block_from_offset(para, del_offset)
+            .expect("rewrap offset");
+        assert!(from > 0);
+        assert!(
+            !layout.rewrap_block_from(&text, &reverted_blocks, &m, para, from),
+            "removing closing backtick changes upstream kinds and must fall back"
+        );
+        layout.truncate_from(para);
+        layout.extend(&text, &reverted_blocks, &m, 0);
+
+        let mut fresh_reverted = Layout::begin(&reverted_blocks, width);
+        fresh_reverted.extend(&text, &reverted_blocks, &m, 0);
+        assert_eq!(layout.lines(), fresh_reverted.lines());
+        assert!(close(layout.total(), fresh_reverted.total()));
     }
 }

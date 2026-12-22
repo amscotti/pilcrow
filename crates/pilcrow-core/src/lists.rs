@@ -105,6 +105,242 @@ pub fn next_marker(line: &str, item: Item) -> String {
     marker
 }
 
+/// Parse leading blockquote markers (including nested `> > `) on one line.
+/// Returns `(marker_end, continuation)` where `marker_end` is the byte offset
+/// past the final marker's optional space/tab and `continuation` is the prefix
+/// to insert on the next line (always ending in whitespace).
+pub fn quote_prefix(line: &str) -> Option<(usize, String)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let mut spaces = 0;
+        while i + spaces < bytes.len() && spaces < 3 && bytes[i + spaces] == b' ' {
+            spaces += 1;
+        }
+        if bytes.get(i + spaces) != Some(&b'>') {
+            break;
+        }
+        i += spaces + 1;
+        depth += 1;
+        if matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut continuation = String::with_capacity(i + 1);
+    continuation.push_str(&line[..i]);
+    if !continuation.ends_with([' ', '\t']) {
+        continuation.push(' ');
+    }
+    Some((i, continuation))
+}
+
+fn indent_cols(line: &[u8]) -> usize {
+    let mut cols = 0;
+    for &byte in line {
+        match byte {
+            b' ' => cols += 1,
+            b'\t' => cols += 4,
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn is_fence_delimiter(line: &[u8]) -> bool {
+    let trimmed = line
+        .iter()
+        .position(|&b| !space(b))
+        .map_or(&[][..], |i| &line[i..]);
+    trimmed.starts_with(b"```") || trimmed.starts_with(b"~~~")
+}
+
+/// Byte span of the contiguous list run containing `anchor_offset` (lines of
+/// list items and indented continuation lines, bounded by blank lines, fences,
+/// or unindented non-list lines).
+pub fn contiguous_list_run(text: &str, anchor_offset: usize) -> Option<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let clamped = crate::buffer::boundary_at_or_before(text, anchor_offset.min(text.len()));
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            lines.push((start, idx));
+            start = idx + 1;
+        }
+    }
+    lines.push((start, text.len()));
+
+    let anchor_line = lines
+        .iter()
+        .position(|&(s, e)| clamped >= s && clamped <= e)?;
+
+    let is_list_or_cont = |idx: usize| -> bool {
+        let (s, e) = lines[idx];
+        let raw = text[s..e].trim_end_matches('\r').as_bytes();
+        if raw.iter().all(|&b| space(b)) || is_fence_delimiter(raw) {
+            return false;
+        }
+        parse(raw).is_some() || indent_cols(raw) >= 2
+    };
+
+    if !is_list_or_cont(anchor_line) {
+        return None;
+    }
+
+    let mut first = anchor_line;
+    while first > 0 && is_list_or_cont(first - 1) {
+        first -= 1;
+    }
+    // Trim any leading non-list indented lines before the first actual list item.
+    while first <= anchor_line {
+        let (s, e) = lines[first];
+        let raw = text[s..e].trim_end_matches('\r').as_bytes();
+        if parse(raw).is_some() {
+            break;
+        }
+        first += 1;
+    }
+    if first > anchor_line {
+        return None;
+    }
+
+    let mut last = anchor_line;
+    while last + 1 < lines.len() && is_list_or_cont(last + 1) {
+        last += 1;
+    }
+    Some(lines[first].0..lines[last].1)
+}
+
+/// Result of renumbering the contiguous ordered-list run around an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenumberEdit {
+    pub range: std::ops::Range<usize>,
+    pub replacement: String,
+    pub mapped_offsets: Vec<usize>,
+}
+
+/// Renumber contiguous ordered-list items in the list run containing
+/// `anchor_offset`. When `reset_nested` is true (used after Tab/Shift+Tab),
+/// nested sub-lists start from `1`; when false (used after Return), each level
+/// keeps its first item's existing starting number.
+pub fn renumber_ordered_run(
+    text: &str,
+    anchor_offset: usize,
+    reset_nested: bool,
+    offsets: &[usize],
+) -> Option<RenumberEdit> {
+    let run = contiguous_list_run(text, anchor_offset)?;
+    let slice = &text[run.clone()];
+    // Stack entries: `(indent_cols, Some((next_number, punct)) for ordered | None for bullet)`
+    let mut stack: Vec<(usize, Option<(usize, u8)>)> = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    let mut line_start = run.start;
+    for raw_line in slice.split('\n') {
+        let line_bytes = raw_line.trim_end_matches('\r').as_bytes();
+        if let Some(item) = parse(line_bytes) {
+            let cols = indent_cols(line_bytes);
+            while stack.last().is_some_and(|&(top_cols, _)| top_cols > cols) {
+                stack.pop();
+            }
+            if item.ordered {
+                let mut digits_end = item.indent;
+                while digits_end < line_bytes.len() && line_bytes[digits_end].is_ascii_digit() {
+                    digits_end += 1;
+                }
+                let expected = if let Some(&(top_cols, state)) = stack.last()
+                    && top_cols == cols
+                {
+                    match state {
+                        Some((next_num, punct)) if punct == item.punct => {
+                            if let Some(top) = stack.last_mut() {
+                                top.1 = Some((next_num.saturating_add(1), punct));
+                            }
+                            next_num
+                        }
+                        _ => {
+                            let start_num = if reset_nested && stack.len() > 1 {
+                                1
+                            } else {
+                                item.number
+                            };
+                            if let Some(top) = stack.last_mut() {
+                                top.1 = Some((start_num.saturating_add(1), item.punct));
+                            }
+                            start_num
+                        }
+                    }
+                } else {
+                    let start_num = if reset_nested && !stack.is_empty() {
+                        1
+                    } else {
+                        item.number
+                    };
+                    stack.push((cols, Some((start_num.saturating_add(1), item.punct))));
+                    start_num
+                };
+                if expected != item.number {
+                    edits.push((
+                        line_start + item.indent,
+                        line_start + digits_end,
+                        expected.to_string(),
+                    ));
+                }
+            } else if stack.last().is_some_and(|&(top_cols, _)| top_cols == cols) {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = None;
+                }
+            } else {
+                stack.push((cols, None));
+            }
+        }
+        line_start += raw_line.len() + 1;
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+
+    let mut replacement = String::with_capacity(slice.len() + 16);
+    let mut cursor = run.start;
+    for &(start, end, ref rep) in &edits {
+        replacement.push_str(&text[cursor..start]);
+        replacement.push_str(rep);
+        cursor = end;
+    }
+    replacement.push_str(&text[cursor..run.end]);
+
+    let mapped_offsets = offsets
+        .iter()
+        .map(|&pos| {
+            let mut delta: isize = 0;
+            for &(start, end, ref rep) in &edits {
+                if pos < start {
+                    break;
+                } else if pos <= end {
+                    let within = (pos - start).min(rep.len());
+                    return (start as isize + delta + within as isize).max(0) as usize;
+                } else {
+                    delta += rep.len() as isize - (end - start) as isize;
+                }
+            }
+            (pos as isize + delta).max(0) as usize
+        })
+        .collect();
+
+    Some(RenumberEdit {
+        range: run,
+        replacement,
+        mapped_offsets,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +373,67 @@ mod tests {
         let line = "3. item";
         let item = parse(line.as_bytes()).expect("ordered");
         assert_eq!(next_marker(line, item), "4. ");
+    }
+
+    #[test]
+    fn quote_prefix_handles_single_nested_and_empty_quotes() {
+        assert_eq!(quote_prefix("> hello"), Some((2, "> ".to_owned())));
+        assert_eq!(quote_prefix("> > nested"), Some((4, "> > ".to_owned())));
+        assert_eq!(quote_prefix(">> tight"), Some((3, ">> ".to_owned())));
+        assert_eq!(quote_prefix(">nospace"), Some((1, "> ".to_owned())));
+        assert_eq!(quote_prefix("  > indented"), Some((4, "  > ".to_owned())));
+        assert_eq!(quote_prefix("> "), Some((2, "> ".to_owned())));
+        assert_eq!(quote_prefix("plain"), None);
+        assert_eq!(quote_prefix("    > code"), None);
+    }
+
+    #[test]
+    fn renumber_ordered_run_fixes_middle_insert_and_preserves_custom_start() {
+        let text = "1. one\n2. \n2. two\n3. three";
+        let caret = "1. one\n2. ".len();
+        let edit = renumber_ordered_run(text, caret, false, &[caret]).expect("renumber");
+        assert_eq!(edit.range, 0..text.len());
+        assert_eq!(edit.replacement, "1. one\n2. \n3. two\n4. three");
+        assert_eq!(edit.mapped_offsets, vec![caret]);
+
+        // Preserves custom starting number.
+        let custom = "5. five\n6. \n6. six\n7. seven";
+        let edit = renumber_ordered_run(custom, 8, false, &[11]).expect("renumber");
+        assert_eq!(edit.replacement, "5. five\n6. \n7. six\n8. seven");
+        assert_eq!(edit.mapped_offsets, vec![11]);
+
+        // Already sequential returns None.
+        assert_eq!(
+            renumber_ordered_run("1. a\n2. b\n3. c", 0, false, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn renumber_ordered_run_handles_nested_tab_and_shift_tab_and_width_changes() {
+        // Tabbed `2. two` under `1. one` resets nested sub-list to 1 and closes outer gap.
+        let indented = "1. one\n  2. two\n3. three";
+        let caret = "1. one\n  2. t".len();
+        let edit = renumber_ordered_run(indented, 9, true, &[caret]).expect("renumber");
+        assert_eq!(edit.replacement, "1. one\n  1. two\n2. three");
+        assert_eq!(edit.mapped_offsets, vec![caret]);
+
+        // Shift+Tab on `  1. two` merges back into outer list and resets orphaned child.
+        let outdented = "1. one\n1. two\n  2. three\n2. four";
+        let edit = renumber_ordered_run(outdented, 8, true, &[8]).expect("renumber");
+        assert_eq!(edit.replacement, "1. one\n2. two\n  1. three\n3. four");
+
+        // Digit width change (9. -> 10.) shifts caret accurately.
+        let wide = "9. a\n9. b";
+        let caret = wide.len(); // end of "9. b"
+        let edit = renumber_ordered_run(wide, 6, false, &[caret]).expect("renumber");
+        assert_eq!(edit.replacement, "9. a\n10. b");
+        assert_eq!(edit.mapped_offsets, vec![caret + 1]);
+
+        // Stops at blank lines and leaves separate lists untouched.
+        let separate = "1. a\n1. b\n\n9. untouched\n9. untouched";
+        let edit = renumber_ordered_run(separate, 0, false, &[]).expect("renumber");
+        assert_eq!(edit.range, 0.."1. a\n1. b".len());
+        assert_eq!(edit.replacement, "1. a\n2. b");
     }
 }

@@ -83,6 +83,12 @@ pub fn install_editor_keybindings_for(cx: &mut App, platform: Platform) {
         ),
     };
 
+    if platform == Platform::Other {
+        // On US keyboards Linux (and Windows) fold Shift+. into `>` and clear
+        // `modifiers.shift`. Keep `ctrl-shift-.` last so menus and the Command
+        // Palette still display the familiar chord label.
+        cx.bind_keys([KeyBinding::new("ctrl->", Quote, Some("Editor"))]);
+    }
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", Delete, Some("Editor")),
@@ -277,7 +283,11 @@ pub fn install_app_keybindings_for(cx: &mut App, platform: Platform) {
         KeyBinding::new(size_down, TextSizeDown, Some("NoteWindow")),
         KeyBinding::new(size_reset, TextSizeReset, Some("NoteWindow")),
         KeyBinding::new(palette, ToggleCommandPalette, Some("NoteWindow")),
+        KeyBinding::new(palette, ToggleCommandPalette, Some("CommandPalette")),
+        KeyBinding::new(quit, QuitApp, Some("CommandPalette")),
         KeyBinding::new(versions, BrowseVersions, Some("NoteWindow")),
+        KeyBinding::new(versions, BrowseVersions, Some("VersionsModal")),
+        KeyBinding::new(quit, QuitApp, Some("VersionsModal")),
     ]);
     if platform == Platform::MacOs {
         cx.bind_keys([

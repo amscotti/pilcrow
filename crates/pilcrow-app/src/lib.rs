@@ -350,6 +350,7 @@ pub struct NoteWindow {
     confirm_discard: bool,
     typing_chrome_hidden: bool,
     pointer_awake: bool,
+    session_start_words: usize,
     palette: Option<overlays::CommandPaletteState>,
     versions_modal: Option<overlays::VersionsModalState>,
     versions_generation: u64,
@@ -429,6 +430,7 @@ impl NoteWindow {
             Arc::from(text)
         };
         let saved_hash = content_hash(&saved_text);
+        let session_start_words = editor.read(cx).stats().words;
         let document = NoteDocument {
             path: file.path,
             identity: file.identity,
@@ -475,6 +477,7 @@ impl NoteWindow {
             confirm_discard: false,
             typing_chrome_hidden: false,
             pointer_awake: false,
+            session_start_words,
             palette: None,
             versions_modal: None,
             versions_generation: 0,
@@ -894,8 +897,10 @@ impl NoteWindow {
                     let backup_path = path.clone();
                     let previous = (!adopting).then(|| Arc::clone(&self.saved_text));
                     let backup_text = snapshot.clone();
+                    let guard = SaveGuard::begin();
                     cx.background_executor()
                         .spawn(async move {
+                            let _guard = guard;
                             if let Some(previous) = previous
                                 && !previous.is_empty()
                                 && previous != backup_text
@@ -1359,6 +1364,7 @@ impl NoteWindow {
                     Ok((text, disk)) => {
                         note.editor
                             .update(cx, |editor, cx| editor.replace_document(&text, cx));
+                        note.session_start_words = note.editor.read(cx).stats().words;
                         note.set_saved(Arc::from(text));
                         note.dirty_cache.set(None);
                         note.title_cache.set(None);
@@ -1631,19 +1637,11 @@ impl NoteWindow {
     }
 
     fn suggested_save_name(&self, cx: &App) -> String {
-        let title = self.title(cx);
-        let cleaned = title
-            .chars()
-            .map(|character| match character {
-                '/' | '\\' | ':' => '-',
-                other => other,
-            })
-            .collect::<String>();
-        let cleaned = cleaned.trim();
+        let cleaned = sanitize_filename_stem(&self.title(cx));
         if cleaned.is_empty() {
             "Untitled.md".to_owned()
         } else if cleaned.ends_with(".md") || cleaned.ends_with(".markdown") {
-            cleaned.to_owned()
+            cleaned
         } else {
             format!("{cleaned}.md")
         }
@@ -1829,10 +1827,12 @@ impl Render for NoteWindow {
         let revision = self.editor.read(cx).revision();
         if self.conflict && self.conflict_revision != Some(revision) {
             // The person changed the document after the conflict. Do not carry
-            // the old overwrite permit forward; the next Save checks again.
+            // the old overwrite permit or stale conflict banner forward; the
+            // next Save checks again.
             self.conflict = false;
             self.conflict_disk = None;
             self.conflict_revision = None;
+            self.error = None;
         }
         let title = self.title(cx);
         let show_edited = self.shows_edited_badge(cx);
@@ -1939,7 +1939,7 @@ impl Render for NoteWindow {
         }
         let editor = self.editor.read(cx);
         let stats = editor.selection_stats().map_or_else(
-            || editor.stats().footer_label(),
+            || footer_stats_label(editor.stats(), self.session_start_words),
             |selected| {
                 format!(
                     "{} selected · {} · {}",
@@ -2058,7 +2058,10 @@ impl Render for NoteWindow {
 
         div()
             .id("note-window")
-            .key_context("NoteWindow")
+            .when(
+                self.palette.is_none() && self.versions_modal.is_none(),
+                |el| el.key_context("NoteWindow"),
+            )
             .relative()
             .size_full()
             .flex()
@@ -2151,15 +2154,14 @@ impl QuitSnapshot {
         if !self.dirty {
             return (None, false);
         }
-        (
-            write_recovery(
-                &self.text,
-                &self.title,
-                self.path.as_deref(),
-                &self.data_root,
-            ),
-            false,
-        )
+        let journal = write_recovery(
+            &self.text,
+            &self.title,
+            self.path.as_deref(),
+            &self.data_root,
+        );
+        let durable = journal.is_some();
+        (journal, durable)
     }
 
     /// A clean note whose on-disk bytes are no longer the version this window
@@ -2567,20 +2569,50 @@ fn choose_save_directory(
     PathBuf::from(".")
 }
 
-/// A filesystem-safe name for export and Save As.
-fn safe_file_stem(title: &str) -> String {
-    let stem: String = title
+/// Subtle session word delta label for the quiet footer, or `None` when
+/// unchanged since the note opened (or reloaded).
+fn session_word_delta_label(current_words: usize, session_start_words: usize) -> Option<String> {
+    let delta = current_words as isize - session_start_words as isize;
+    match delta {
+        0 => None,
+        1 => Some("+1 word".to_owned()),
+        -1 => Some("-1 word".to_owned()),
+        n if n > 0 => Some(format!("+{n} words")),
+        n => Some(format!("{n} words")),
+    }
+}
+
+fn footer_stats_label(stats: pilcrow_core::Stats, session_start_words: usize) -> String {
+    match session_word_delta_label(stats.words, session_start_words) {
+        Some(delta) => format!("{} · {delta}", stats.footer_label()),
+        None => stats.footer_label(),
+    }
+}
+
+/// Sanitize a proposed filename stem across macOS, Linux, and Windows.
+fn sanitize_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
         .chars()
         .map(|ch| match ch {
-            '/' | '\\' | ':' | '\0' => '-',
-            _ => ch,
+            '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' => '-',
+            ch if ch.is_ascii_control() => '-',
+            other => other,
         })
         .collect();
-    let stem = stem.trim();
+    cleaned
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim()
+        .to_owned()
+}
+
+/// A filesystem-safe name for export and Save As.
+fn safe_file_stem(title: &str) -> String {
+    let stem = sanitize_filename_stem(title);
     if stem.is_empty() {
         "note".to_owned()
     } else {
-        stem.to_owned()
+        stem
     }
 }
 
