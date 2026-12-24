@@ -34,6 +34,7 @@ pub struct MenuOptions {
     pub measure: Option<MenuMeasure>,
     pub high_contrast: bool,
     pub spellcheck: bool,
+    pub scale_text_with_window: bool,
     pub focus: Option<MenuFocus>,
     pub typewriter: bool,
     pub reading: bool,
@@ -49,6 +50,7 @@ impl Default for MenuOptions {
             measure: None,
             high_contrast: false,
             spellcheck: true,
+            scale_text_with_window: true,
             focus: None,
             typewriter: false,
             reading: false,
@@ -75,6 +77,11 @@ impl MenuOptions {
 
     pub fn with_spellcheck(mut self, spellcheck: bool) -> Self {
         self.spellcheck = spellcheck;
+        self
+    }
+
+    pub fn with_scale_text_with_window(mut self, scale_text_with_window: bool) -> Self {
+        self.scale_text_with_window = scale_text_with_window;
         self
     }
 
@@ -191,11 +198,16 @@ pub fn menus(options: &MenuOptions) -> [Menu; 6] {
             ),
             MenuItem::action("Typewriter", ToggleTypewriter).checked(options.typewriter),
             MenuItem::action("Reading View", ToggleReading).checked(options.reading),
-            MenuItem::submenu(Menu::new("Text Size").items([
-                MenuItem::action("Increase", TextSizeUp),
-                MenuItem::action("Decrease", TextSizeDown),
-                MenuItem::action("Actual Size", TextSizeReset),
-            ])),
+            MenuItem::submenu(
+                Menu::new("Text Size").items([
+                    MenuItem::action("Increase", TextSizeUp),
+                    MenuItem::action("Decrease", TextSizeDown),
+                    MenuItem::action("Actual Size", TextSizeReset),
+                    MenuItem::separator(),
+                    MenuItem::action("Scale with Window", ToggleScaleTextWithWindow)
+                        .checked(options.scale_text_with_window),
+                ]),
+            ),
             MenuItem::submenu(
                 Menu::new("Measure").items([
                     MenuItem::action("Narrow", MeasureNarrow)

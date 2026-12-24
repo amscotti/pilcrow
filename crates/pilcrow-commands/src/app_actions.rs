@@ -29,6 +29,7 @@ actions!(
         TextSizeUp,
         TextSizeDown,
         TextSizeReset,
+        ToggleScaleTextWithWindow,
         MeasureNarrow,
         MeasureStandard,
         MeasureWide,

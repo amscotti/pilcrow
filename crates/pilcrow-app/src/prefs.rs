@@ -117,6 +117,8 @@ pub struct Prefs {
     pub contrast: Contrast,
     #[serde(default = "default_spellcheck")]
     pub spellcheck: bool,
+    #[serde(default = "default_scale_text_with_window")]
+    pub scale_text_with_window: bool,
 }
 
 impl Default for Prefs {
@@ -127,6 +129,7 @@ impl Default for Prefs {
             measure: Measure::default(),
             contrast: Contrast::default(),
             spellcheck: default_spellcheck(),
+            scale_text_with_window: default_scale_text_with_window(),
         }
     }
 }
@@ -138,6 +141,10 @@ fn default_text_scale() -> f32 {
 }
 
 fn default_spellcheck() -> bool {
+    true
+}
+
+fn default_scale_text_with_window() -> bool {
     true
 }
 
@@ -265,6 +272,7 @@ pub fn current_for_test(cx: &gpui::App) -> Prefs {
         measure: prefs.measure,
         contrast: prefs.contrast,
         spellcheck: prefs.spellcheck,
+        scale_text_with_window: prefs.scale_text_with_window,
     }
 }
 
@@ -373,15 +381,17 @@ mod tests {
             measure: Measure::Wide,
             contrast: Contrast::High,
             spellcheck: false,
+            scale_text_with_window: false,
         };
         save_to(&path, prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
 
-        // Older settings files without `spellcheck` keep spellcheck enabled.
+        // Older settings files without `spellcheck` or `scale_text_with_window` keep both enabled.
         std::fs::write(&path, r#"{"appearance":"dark"}"#).expect("legacy");
         let legacy = load_from(&path);
         assert_eq!(legacy.appearance, Appearance::Dark);
         assert!(legacy.spellcheck);
+        assert!(legacy.scale_text_with_window);
 
         std::fs::write(&path, b"not json").expect("corrupt");
         assert_eq!(load_from(&path), Prefs::default());
@@ -396,6 +406,7 @@ mod tests {
             measure: Measure::Standard,
             contrast: Contrast::Standard,
             spellcheck: true,
+            scale_text_with_window: true,
         };
         assert_eq!(
             tokens(auto, gpui::WindowAppearance::Dark).paper,
@@ -411,6 +422,7 @@ mod tests {
             measure: Measure::Standard,
             contrast: Contrast::Standard,
             spellcheck: true,
+            scale_text_with_window: true,
         };
         assert_eq!(
             tokens(light, gpui::WindowAppearance::Dark).paper,

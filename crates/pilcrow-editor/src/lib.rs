@@ -47,7 +47,7 @@ use pilcrow_core::{
     format_command, inline, inline_kinds, inline_links, lists, rescan_from, scan_blocks,
     search as text_search,
 };
-use pilcrow_ui::page::{Page, responsive_page_for};
+use pilcrow_ui::page::{Page, effective_scale_for, responsive_page_for};
 use pilcrow_ui::theme::Tokens;
 use pilcrow_ui::typography::{BODY_SIZE, HEAD, LEADING, MEASURE_CHARS, line_height};
 use unicode_segmentation::UnicodeSegmentation;
@@ -844,6 +844,15 @@ pub struct EditorView {
     tokens: Tokens,
     /// Reader-selected body scale. Geometry is derived; the bytes never change.
     scale: f32,
+    /// When enabled, text size smoothly follows the window width around the
+    /// reader's manual `scale`.
+    scale_text_with_window: bool,
+    /// Active rendered scale (manual `scale`, optionally multiplied by the
+    /// window-width factor). Updated only on resize or setting changes so
+    /// typing never jumps or reflows.
+    effective_scale: f32,
+    /// Window width used to compute `effective_scale` (`NaN` before first layout).
+    effective_scale_width: f32,
     /// Reader-selected measure, in `x` characters.
     measure_chars: usize,
     focus: bool,
@@ -936,6 +945,9 @@ impl EditorView {
             marked: None,
             tokens,
             scale: 1.0,
+            scale_text_with_window: true,
+            effective_scale: 1.0,
+            effective_scale_width: f32::NAN,
             measure_chars: MEASURE_CHARS,
             focus: false,
             focus_scope: FocusScope::Paragraph,
@@ -1007,6 +1019,16 @@ impl EditorView {
         self.scale
     }
 
+    /// The active rendered scale (including window-width scaling when enabled).
+    pub fn effective_scale(&self) -> f32 {
+        self.effective_scale
+    }
+
+    /// Whether text size automatically scales with the window width.
+    pub fn scale_text_with_window(&self) -> bool {
+        self.scale_text_with_window
+    }
+
     pub fn measure_chars(&self) -> usize {
         self.measure_chars
     }
@@ -1032,6 +1054,54 @@ impl EditorView {
         cx.notify();
     }
 
+    fn apply_effective_scale(&mut self, next: f32) -> bool {
+        if (self.effective_scale - next).abs() < f32::EPSILON {
+            return false;
+        }
+        self.effective_scale = next;
+        self.layout = None;
+        self.rewrap_block = None;
+        self.measured_column.set(f32::NAN);
+        self.shape_cache.borrow_mut().lines.clear();
+        true
+    }
+
+    fn recompute_effective_scale(&mut self) -> bool {
+        let next = if self.effective_scale_width.is_finite() {
+            effective_scale_for(
+                self.scale,
+                self.effective_scale_width,
+                self.scale_text_with_window,
+            )
+        } else {
+            self.scale
+        };
+        self.apply_effective_scale(next)
+    }
+
+    fn sync_effective_scale(&mut self, window_width: f32) {
+        if self.effective_scale_width == window_width {
+            return;
+        }
+        self.effective_scale_width = window_width;
+        let next = effective_scale_for(self.scale, window_width, self.scale_text_with_window);
+        self.apply_effective_scale(next);
+    }
+
+    /// Enable or disable window-width text scaling. Layout, cached shapes,
+    /// and the measuring column update on the next paint when the effective
+    /// scale changes; the reader's manual `scale` is preserved.
+    pub fn set_scale_text_with_window(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.scale_text_with_window == enabled {
+            return;
+        }
+        self.scale_text_with_window = enabled;
+        if self.recompute_effective_scale() {
+            self.reveal_pending = true;
+        }
+        cx.notify();
+    }
+
     /// Change the body scale. Layout, cached shapes and the measuring column
     /// are all derived from it, so they are rebuilt at the next paint.
     pub fn set_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
@@ -1040,6 +1110,7 @@ impl EditorView {
             return;
         }
         self.scale = scale;
+        self.recompute_effective_scale();
         self.layout = None;
         self.rewrap_block = None;
         self.measured_column.set(f32::NAN);
@@ -2299,7 +2370,7 @@ impl EditorView {
             scan_from == edit_block || self.blocks.get(scan_from) == next_blocks.get(scan_from);
         let resume = if previous_same { edit_block } else { scan_from };
         if self.layout.as_ref().is_some_and(|layout| {
-            layout.matches_scaled(old_revision, self.layout_width, self.scale)
+            layout.matches_scaled(old_revision, self.layout_width, self.effective_scale)
         }) {
             if let Some(layout) = self.layout.as_mut() {
                 if previous_same
@@ -2682,11 +2753,11 @@ impl EditorView {
             self.marked.as_ref(),
             self.focus_view(),
             &self.tokens,
-            self.scale,
+            self.effective_scale,
         );
         let shaped = window.text_system().shape_line(
             text.clone(),
-            px(style::look_scaled(block, self.scale).size),
+            px(style::look_scaled(block, self.effective_scale).size),
             &runs,
             None,
         );
@@ -2700,11 +2771,17 @@ impl EditorView {
         if cached.is_finite() {
             return cached;
         }
+        let width = self.measure_column_for_scale(window, self.effective_scale);
+        self.measured_column.set(width);
+        width
+    }
+
+    fn measure_column_for_scale(&self, window: &Window, scale: f32) -> f32 {
         let ruler = SharedString::new("x".repeat(self.measure_chars));
         let run = TextRun {
             len: ruler.len(),
             font: font_for(MeasureStyle {
-                size: BODY_SIZE * self.scale,
+                size: BODY_SIZE * scale,
                 bold: false,
                 italic: false,
                 mono: false,
@@ -2714,19 +2791,18 @@ impl EditorView {
             underline: None,
             strikethrough: None,
         };
-        let width = window
+        window
             .text_system()
-            .shape_line(ruler, FONT_SIZE * self.scale, &[run], None)
+            .shape_line(ruler, FONT_SIZE * scale, &[run], None)
             .width()
-            / px(1.0);
-        self.measured_column.set(width);
-        width
+            / px(1.0)
     }
 
     /// Make sure the placed page covers the caret's block and the viewport
     /// plus one page of run-up. The work is bounded: if the caret is at the far
     /// end of a very long note, the next frame continues from the frontier.
     fn ensure_layout(&mut self, window: &mut Window, window_width: f32, viewport: f32) -> f32 {
+        self.sync_effective_scale(window_width);
         let desired = self.measure_column(window);
         let column = responsive_page_for(window_width, desired).column;
         self.layout_width = column;
@@ -2734,13 +2810,13 @@ impl EditorView {
         if self
             .layout
             .as_ref()
-            .is_none_or(|layout| !layout.matches_scaled(revision, column, self.scale))
+            .is_none_or(|layout| !layout.matches_scaled(revision, column, self.effective_scale))
         {
             self.layout = Some(Layout::begin_at_scaled(
                 &self.blocks,
                 column,
                 revision,
-                self.scale,
+                self.effective_scale,
             ));
             self.rewrap_block = None;
         }
@@ -2828,7 +2904,7 @@ impl EditorView {
             && let Some(prev) = self.blocks.get(block_index - 1).copied()
             && matches!(prev.kind, BlockKind::Paragraph | BlockKind::Quote)
         {
-            let prev_look = style::look_scaled(prev, self.scale);
+            let prev_look = style::look_scaled(prev, self.effective_scale);
             let lines = layout.lines();
             let idx = lines.partition_point(|placed| (placed.block as usize) < block_index);
             let prev_x = idx
@@ -2843,7 +2919,7 @@ impl EditorView {
         Some((
             0.0,
             top,
-            style::line_height(style::look_scaled(block, self.scale)),
+            style::line_height(style::look_scaled(block, self.effective_scale)),
         ))
     }
 
@@ -3637,7 +3713,7 @@ impl EditorView {
         let step = self
             .last_bounds
             .map(|bounds| {
-                ((bounds.size.height - HEAD_PX) / (LINE_HEIGHT * self.scale))
+                ((bounds.size.height - HEAD_PX) / (LINE_HEIGHT * self.effective_scale))
                     .floor()
                     .clamp(1.0, 40.0) as isize
             })
@@ -4187,7 +4263,7 @@ impl EditorView {
     }
 
     fn reading_line_step(&mut self, lines: f32, cx: &mut Context<Self>) {
-        let step = LINE_HEIGHT_F32 * self.scale * 3.0;
+        let step = LINE_HEIGHT_F32 * self.effective_scale * 3.0;
         let current = (-self.reading_scroll.offset().y / px(1.0)).max(0.0);
         let max = self.reading_scroll.max_offset().y / px(1.0);
         let target = (current + step * lines).clamp(0.0, max.max(0.0));
@@ -4612,7 +4688,11 @@ impl EditorView {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
-        let delta = event.delta.pixel_delta(LINE_HEIGHT * self.scale).y / px(1.0);
+        let delta = event
+            .delta
+            .pixel_delta(LINE_HEIGHT * self.effective_scale)
+            .y
+            / px(1.0);
         let viewport = ((bounds.size.height - HEAD_PX) / px(1.0)).max(0.0);
         let total = self.estimated_total.max(layout.total());
         let max_scroll = self.max_scroll_for(total, viewport);
@@ -4659,7 +4739,11 @@ impl EditorView {
             && self.last_revision == self.buffer.revision()
             && self.last_layout_width == self.layout_width
             && self.layout.as_ref().is_some_and(|layout| {
-                layout.matches_scaled(self.buffer.revision(), self.layout_width, self.scale)
+                layout.matches_scaled(
+                    self.buffer.revision(),
+                    self.layout_width,
+                    self.effective_scale,
+                )
             })
             && (self.last_scroll - self.scroll).abs() < 0.01
     }
