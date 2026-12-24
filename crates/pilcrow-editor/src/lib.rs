@@ -4043,7 +4043,12 @@ impl EditorView {
         // Grapheme boundaries come from the file, not the painted string: a
         // soft newline is painted as a space, but a CRLF is still one cluster.
         let text = &self.buffer.text()[line.start..line.end];
-        let local = closest_grapheme_index(&line.shaped, text, x - line.bounds.left());
+        let local_x = clamp_pixels(
+            x - line.bounds.left(),
+            px(0.0),
+            line.shaped.width.max(px(0.0)),
+        );
+        let local = closest_grapheme_index(&line.shaped, text, local_x);
         boundary_at_or_before(
             self.buffer.text(),
             line.start.saturating_add(local).min(line.end),
@@ -4071,22 +4076,31 @@ impl EditorView {
         self.offset_for_point(position)
     }
 
+    /// Map a press anywhere on the writing page (including the side margins)
+    /// to the nearest byte on that line, while keeping the head/titlebar band
+    /// and outside chrome ignored.
+    fn offset_for_page_click(&self, position: gpui::Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        if !self.layout_is_current()
+            || position.y < bounds.top() + HEAD_PX
+            || position.y > bounds.bottom()
+            || position.x < bounds.left()
+            || position.x > bounds.right()
+        {
+            return None;
+        }
+        self.offset_for_point(position)
+    }
+
     /// A drag keeps selecting even when the pointer leaves the measured
-    /// column or the page: clamp to the nearest text edge instead of freezing.
+    /// column or the page: clamp vertically to the viewport and let
+    /// `offset_in_geometry` clamp horizontally to the line's shaped edges.
     fn offset_for_drag(&self, position: gpui::Point<Pixels>) -> Option<usize> {
         let bounds = self.last_bounds?;
-        let page = self.last_page?;
-        let layout = self.layout.as_ref()?;
-        let page_left = self.page_left(bounds);
-        let column_left = page_left - px(layout.max_hang());
-        let column_right = page_left + px(page.column);
-        let x = clamp_pixels(position.x, column_left, column_right - px(1.0));
-        let y = clamp_pixels(
-            position.y,
-            bounds.top() + HEAD_PX,
-            bounds.bottom() - px(1.0),
-        );
-        self.offset_for_point(point(x, y))
+        let min_y = bounds.top() + HEAD_PX;
+        let max_y = (bounds.bottom() - px(1.0)).max(min_y);
+        let y = clamp_pixels(position.y, min_y, max_y);
+        self.offset_for_point(point(position.x, y))
     }
 
     fn offset_for_point(&self, position: gpui::Point<Pixels>) -> Option<usize> {
@@ -4439,11 +4453,13 @@ impl EditorView {
             self.toggle_task(task, window, cx);
             return;
         }
-        let Some(offset) = self.hit_test_offset(event.position) else {
+        let on_text = self.hit_test_offset(event.position).is_some();
+        let Some(offset) = self.offset_for_page_click(event.position) else {
             self.end_drag(window);
             return;
         };
-        if event.click_count == 1
+        if on_text
+            && event.click_count == 1
             && event.modifiers.secondary(cx)
             && let Some(url) = self.link_url_at(offset)
         {

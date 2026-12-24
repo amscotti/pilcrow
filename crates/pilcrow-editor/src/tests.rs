@@ -368,8 +368,8 @@ fn click_after_margin_maps_to_the_expected_boundary(cx: &mut TestAppContext) {
     cx.simulate_click(point(margin_x, y), gpui::Modifiers::default());
     assert_eq!(
         editor.read_with(&cx, |editor, _| editor.caret()),
-        2,
-        "a click outside the measured column must not move the caret"
+        0,
+        "a click in the left margin should land on the nearest character of that line"
     );
 
     cx.simulate_click(point(target_x, y), gpui::Modifiers::default());
@@ -5638,4 +5638,316 @@ fn tab_and_shift_tab_in_fenced_code_and_frontmatter_do_not_renumber_lines(cx: &m
         "---\ntitle: Test\nnotes: |\n  1. one\n\t  2. two\n  3. three\n---\nbody",
         "Tab inside frontmatter must not renumber numbered lines"
     );
+}
+
+#[gpui::test]
+fn clicking_and_dragging_from_side_margins_selects_on_that_line(cx: &mut TestAppContext) {
+    let full_line = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789abcd";
+    assert_eq!(full_line.len(), 66);
+    let text = format!("# Heading\n\nSecond paragraph\n\n{full_line}");
+    let (mut cx, editor) = editor_window(cx, &text);
+
+    let line1_start = text.find("Second").expect("line 1 start");
+    let line1_end = line1_start + "Second paragraph".len();
+    let line2_start = text.find(full_line).expect("line 2 start");
+    let line2_end = line2_start + full_line.len();
+
+    let (
+        left_margin_x,
+        right_margin_x,
+        hang_strip_x,
+        past_last_char_x,
+        line0_y,
+        line1_y,
+        line2_y,
+        line1_mid_x,
+        line2_mid_x,
+        head_y,
+    ) = editor.read_with(&cx, |editor, _| {
+        let bounds = editor.last_bounds.expect("bounds");
+        let page = editor.last_page.expect("page");
+        let layout = editor.layout.as_ref().expect("layout");
+        let page_left = editor.page_left(bounds);
+        let column_left = page_left - px(layout.max_hang());
+        let column_right = page_left + px(page.column);
+        let line0 = &editor.last_lines[0];
+        let line1 = &editor.last_lines[1];
+        let line2 = &editor.last_lines[2];
+        assert!(
+            layout.max_hang() > 0.0,
+            "heading fixture should exercise max_hang asymmetry"
+        );
+        (
+            bounds.left() + px(20.0),
+            bounds.right() - px(20.0),
+            (column_left + page_left) * 0.5,
+            column_right + px(2.0),
+            line0.bounds.center().y,
+            line1.bounds.center().y,
+            line2.bounds.center().y,
+            line1.bounds.left() + line1.shaped.x_for_index(6),
+            line2.bounds.left() + line2.shaped.x_for_index(56),
+            bounds.top() + px(20.0),
+        )
+    });
+
+    // Place caret on heading first so we verify margin clicks clear prior selection
+    // and move to the clicked line without jumping.
+    cx.simulate_click(point(line1_mid_x, line0_y), gpui::Modifiers::default());
+    let initial_caret = editor.read_with(&cx, |editor, _| editor.caret());
+    assert!(initial_caret < line1_start);
+
+    // Drag from left margin onto line 1 text.
+    cx.simulate_mouse_down(
+        point(left_margin_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        line1_start,
+        "left margin click jumped to the wrong offset"
+    );
+    cx.simulate_mouse_move(
+        point(line1_mid_x, line1_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(line1_mid_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.selection()),
+        Some(line1_start..(line1_start + 6)),
+        "drag from left margin did not select line 1 prefix"
+    );
+
+    // Plain click in right margin clears prior selection and places caret at line 1 end.
+    cx.simulate_click(point(right_margin_x, line1_y), gpui::Modifiers::default());
+    assert_eq!(editor.read_with(&cx, |editor, _| editor.selection()), None);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        line1_end,
+        "right margin click did not land at end of line 1"
+    );
+
+    // Click in heading hang strip beside paragraph line 1 stays at line 1 start.
+    cx.simulate_click(point(hang_strip_x, line1_y), gpui::Modifiers::default());
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        line1_start,
+        "hang-strip click beside paragraph did not land at line 1 start"
+    );
+
+    // Drag from right margin onto line 1 text.
+    cx.simulate_mouse_down(
+        point(right_margin_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(line1_mid_x, line1_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(line1_mid_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.selection()),
+        Some((line1_start + 6)..line1_end),
+        "drag from right margin did not select line 1 suffix"
+    );
+
+    // Drag starting just past the last character of a full 66-char line.
+    cx.simulate_mouse_down(
+        point(past_last_char_x, line2_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        line2_end,
+        "press just past 66-char line did not anchor at line end"
+    );
+    cx.simulate_mouse_move(
+        point(line2_mid_x, line2_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(line2_mid_x, line2_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.selection()),
+        Some((line2_start + 56)..line2_end),
+        "drag from just past full line did not select leftward"
+    );
+
+    // Click in left margin of heading line 0 lands at byte 0.
+    cx.simulate_click(point(left_margin_x, line0_y), gpui::Modifiers::default());
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        0,
+        "left margin click beside heading did not land at byte 0"
+    );
+
+    // Top HEAD_PX titlebar band remains ignored so window drags stay safe.
+    cx.simulate_click(point(left_margin_x, line1_y), gpui::Modifiers::default());
+    let before_head_click = editor.read_with(&cx, |editor, _| editor.caret());
+    cx.simulate_mouse_down(
+        point(line1_mid_x, head_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(line1_mid_x, line2_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(line1_mid_x, line2_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| (editor.caret(), editor.selection())),
+        (before_head_click, None),
+        "press inside HEAD_PX titlebar band should not move caret or select"
+    );
+
+    // IME/AX hit-testing keeps strict column bounds outside the text column.
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            assert_eq!(
+                editor.character_index_for_point(point(left_margin_x, line1_y), window, cx),
+                None
+            );
+            assert_eq!(
+                editor.character_index_for_point(point(right_margin_x, line1_y), window, cx),
+                None
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn margin_drag_works_in_wide_scaled_window(cx: &mut TestAppContext) {
+    cx.update(install_fonts);
+    cx.update(install_keybindings);
+    let text = "first line here\n\nsecond line for wide margin test";
+    let window = cx.open_window(size(px(1600.0), px(700.0)), |_window, cx| {
+        EditorView::new_light(cx, text)
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let editor = window.root(&mut cx).expect("editor root");
+    let focus_handle = editor.read_with(&cx, |editor, _| editor.focus_handle.clone());
+    cx.update(|window, cx| focus_handle.focus(window, cx));
+    redraw(&mut cx);
+
+    let line1_start = text.find("second").expect("line 1 start");
+    let line1_end = text.len();
+    let (left_margin, right_margin, eff_scale, left_x, right_x, mid_x, line1_y) =
+        editor.read_with(&cx, |editor, _| {
+            let bounds = editor.last_bounds.expect("bounds");
+            let page = editor.last_page.expect("page");
+            let width = bounds.size.width / px(1.0);
+            let line1 = &editor.last_lines[1];
+            (
+                page.margin,
+                width - page.margin - page.column,
+                editor.effective_scale(),
+                bounds.left() + px(40.0),
+                bounds.right() - px(40.0),
+                line1.bounds.left() + line1.shaped.x_for_index(6),
+                line1.bounds.center().y,
+            )
+        });
+    assert!(eff_scale > 1.2, "expected scaled text at 1600pt");
+    assert!(
+        (left_margin - right_margin).abs() < 0.5,
+        "wide column should remain centered"
+    );
+
+    cx.simulate_mouse_down(
+        point(left_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(mid_x, line1_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(mid_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.selection()),
+        Some(line1_start..(line1_start + 6))
+    );
+
+    cx.simulate_mouse_down(
+        point(right_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(mid_x, line1_y),
+        Some(MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(mid_x, line1_y),
+        MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.selection()),
+        Some((line1_start + 6)..line1_end)
+    );
+}
+
+#[gpui::test]
+fn cmd_click_in_margin_does_not_open_edge_link(cx: &mut TestAppContext) {
+    let text = "[pilcrow](https://example.com)";
+    let (mut cx, editor) = editor_window(cx, text);
+    let (left_margin_x, right_margin_x, y) = editor.read_with(&cx, |editor, _| {
+        let bounds = editor.last_bounds.expect("bounds");
+        let line = &editor.last_lines[0];
+        (
+            bounds.left() + px(20.0),
+            bounds.right() - px(20.0),
+            line.bounds.center().y,
+        )
+    });
+    let secondary = if cfg!(target_os = "macos") {
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    };
+    cx.simulate_click(point(left_margin_x, y), secondary);
+    assert_eq!(editor.read_with(&cx, |editor, _| editor.caret()), 0);
+    assert_eq!(cx.opened_url(), None);
+
+    cx.simulate_click(point(right_margin_x, y), secondary);
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        text.len()
+    );
+    assert_eq!(cx.opened_url(), None);
 }
