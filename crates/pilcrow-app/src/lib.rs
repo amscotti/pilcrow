@@ -70,6 +70,7 @@ struct Preferences {
     measure: prefs::Measure,
     contrast: prefs::Contrast,
     spellcheck: bool,
+    scale_text_with_window: bool,
 }
 
 impl Default for Preferences {
@@ -80,6 +81,7 @@ impl Default for Preferences {
             measure: prefs::Measure::Standard,
             contrast: prefs::Contrast::Standard,
             spellcheck: true,
+            scale_text_with_window: true,
         }
     }
 }
@@ -214,6 +216,7 @@ fn set_prefs(cx: &mut App, next: Preferences) {
             measure: next.measure,
             contrast: next.contrast,
             spellcheck: next.spellcheck,
+            scale_text_with_window: next.scale_text_with_window,
         };
         let settings_path = app_data_root(cx).join("settings.json");
         PREFERENCES_DIRTY.store(true, Ordering::Relaxed);
@@ -1478,6 +1481,18 @@ impl NoteWindow {
         self.sync_tokens(window, cx);
     }
 
+    fn toggle_scale_text_with_window(
+        &mut self,
+        _: &ToggleScaleTextWithWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = current_prefs(cx);
+        next.scale_text_with_window = !next.scale_text_with_window;
+        set_prefs(cx, next);
+        self.sync_tokens(window, cx);
+    }
+
     fn text_size_up(&mut self, _: &TextSizeUp, window: &mut Window, cx: &mut Context<Self>) {
         let next = prefs::text_scale_step(current_prefs(cx).text_scale, true);
         self.set_text_scale(next, window, cx);
@@ -1806,6 +1821,7 @@ impl NoteWindow {
                 measure: prefs_now.measure,
                 contrast: prefs_now.contrast,
                 spellcheck: prefs_now.spellcheck,
+                scale_text_with_window: prefs_now.scale_text_with_window,
             },
             window.appearance(),
         );
@@ -1818,8 +1834,10 @@ impl NoteWindow {
         let scale = prefs_now.text_scale;
         let measure = prefs_now.measure.chars();
         let spellcheck = prefs_now.spellcheck;
+        let scale_text_with_window = prefs_now.scale_text_with_window;
         self.editor.update(cx, |editor, cx| {
             editor.set_scale(scale, cx);
+            editor.set_scale_text_with_window(scale_text_with_window, cx);
             editor.set_measure(measure, cx);
             editor.set_spellcheck_enabled(spellcheck, cx);
         });
@@ -2097,6 +2115,7 @@ impl Render for NoteWindow {
             .on_action(cx.listener(Self::appearance_dark))
             .on_action(cx.listener(Self::toggle_high_contrast))
             .on_action(cx.listener(Self::toggle_spellcheck))
+            .on_action(cx.listener(Self::toggle_scale_text_with_window))
             .on_action(cx.listener(Self::copy_html))
             .on_action(cx.listener(Self::export_html))
             .on_action(cx.listener(Self::open_recent_action))
@@ -3163,6 +3182,7 @@ fn open_note_window_framed(
                 measure: page.measure,
                 contrast: page.contrast,
                 spellcheck: page.spellcheck,
+                scale_text_with_window: page.scale_text_with_window,
             },
             window.appearance(),
         );
@@ -3185,9 +3205,11 @@ fn open_note_window_framed(
         let scale = page.text_scale;
         let measure = page.measure.chars();
         let spellcheck = page.spellcheck;
+        let scale_text_with_window = page.scale_text_with_window;
         note.update(cx, |note, cx| {
             note.editor.update(cx, |editor, cx| {
                 editor.set_scale(scale, cx);
+                editor.set_scale_text_with_window(scale_text_with_window, cx);
                 editor.set_measure(measure, cx);
                 editor.set_spellcheck_enabled(spellcheck, cx);
             });
@@ -3461,6 +3483,7 @@ pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
         .with_measure(measure)
         .with_high_contrast(current_prefs(cx).contrast == prefs::Contrast::High)
         .with_spellcheck(current_prefs(cx).spellcheck)
+        .with_scale_text_with_window(current_prefs(cx).scale_text_with_window)
         .with_focus(modes.focus)
         .with_typewriter(modes.typewriter)
         .with_reading(modes.reading)
@@ -3521,6 +3544,7 @@ pub fn install(cx: &mut App) {
         measure: loaded.measure,
         contrast: loaded.contrast,
         spellcheck: loaded.spellcheck,
+        scale_text_with_window: loaded.scale_text_with_window,
     });
     sync_platform_appearance(cx, loaded.appearance);
     cx.set_global(RecentFiles(session::load(&root).recent));
@@ -3546,6 +3570,7 @@ pub fn install(cx: &mut App) {
                 measure: prefs.measure,
                 contrast: prefs.contrast,
                 spellcheck: prefs.spellcheck,
+                scale_text_with_window: prefs.scale_text_with_window,
             };
             if let Err(error) = prefs::save_to(&app_data_root(cx).join("settings.json"), saved) {
                 eprintln!("pilcrow: could not save settings: {error:#}");

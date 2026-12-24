@@ -453,13 +453,17 @@ fn heading_markers_hang_and_heading_words_align_with_body_text(cx: &mut TestAppC
 fn list_continuations_and_task_boxes_hang_under_their_words(cx: &mut TestAppContext) {
     let list = format!("- item {}", "word ".repeat(40));
     let (mut cx, list_editor) = editor_window(cx, &list);
-    let (first_x, continuation_x) = list_editor.read_with(&cx, |editor, _| {
+    let (first_x, continuation_x, expected_indent) = list_editor.read_with(&cx, |editor, _| {
         let layout = editor.layout.as_ref().expect("layout");
         let lines: Vec<_> = layout.lines().iter().filter(|line| !line.rule).collect();
         assert!(lines.len() > 1, "the list item did not wrap");
-        (lines[0].x, lines[lines.len() - 1].x)
+        (
+            lines[0].x,
+            lines[lines.len() - 1].x,
+            list_indent() * editor.effective_scale(),
+        )
     });
-    assert_eq!(first_x, list_indent());
+    assert_eq!(first_x, expected_indent);
     assert!(
         continuation_x > first_x,
         "list continuation {continuation_x} did not hang past {first_x}"
@@ -504,13 +508,17 @@ fn a_quote_is_indented_on_every_wrapped_line(cx: &mut TestAppContext) {
         )
     });
     assert!(lines > 1, "the quote did not wrap");
-    let expected = style::look(Block {
-        kind: BlockKind::Quote,
-        level: 0,
-        start: 0,
-        end: 0,
-        marker: 0,
-    })
+    let eff_scale = editor.read_with(&cx, |editor, _| editor.effective_scale());
+    let expected = style::look_scaled(
+        Block {
+            kind: BlockKind::Quote,
+            level: 0,
+            start: 0,
+            end: 0,
+            marker: 0,
+        },
+        eff_scale,
+    )
     .indent;
     assert_eq!(
         indent[0], expected,
@@ -1931,10 +1939,11 @@ fn editing_inside_a_long_paragraph_matches_a_fresh_layout(cx: &mut TestAppContex
     let (incremental, fresh) = cx.update(|window, cx| {
         let editor = editor.read(cx);
         let incremental = editor.layout.as_ref().expect("layout").lines().to_vec();
-        let mut layout = Layout::begin_at(
+        let mut layout = Layout::begin_at_scaled(
             &editor.blocks,
             editor.last_layout_width,
             editor.buffer.revision(),
+            editor.effective_scale(),
         );
         layout.extend(
             editor.buffer.text(),
@@ -2089,10 +2098,11 @@ fn deleting_a_blank_line_rebuilds_a_merged_paragraph_correctly(cx: &mut TestAppC
         let editor = editor.read(cx);
         let text = editor.buffer.text().to_owned();
         let incremental = editor.layout.as_ref().expect("layout").lines().to_vec();
-        let mut layout = Layout::begin_at(
+        let mut layout = Layout::begin_at_scaled(
             &editor.blocks,
             editor.last_layout_width,
             editor.buffer.revision(),
+            editor.effective_scale(),
         );
         layout.extend(
             &text,
@@ -2711,6 +2721,11 @@ fn the_bundled_face_measures_the_column(cx: &mut TestAppContext) {
     // elsewhere (Menlo and DejaVu Sans Mono are both ≈0.602 em), so this
     // catches a silent fallback if install_fonts ever stops registering.
     let (mut cx, editor) = editor_window(cx, "x");
+    cx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_scale_text_with_window(false, cx)
+        });
+    });
     redraw(&mut cx);
     let width = editor.read_with(&cx, |editor, _| editor.laid_out_width());
     assert!(
@@ -3289,6 +3304,125 @@ fn wide_window_centers_editing_column_and_aligns_caret_and_hits(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn window_text_scaling_grows_type_and_stays_centered_across_widths(cx: &mut TestAppContext) {
+    cx.update(install_fonts);
+    cx.update(install_keybindings);
+
+    let mut heights_on = Vec::new();
+    let mut scales_on = Vec::new();
+    let mut heights_off = Vec::new();
+
+    for width in [560.0, 1000.0, 1280.0, 1600.0] {
+        let window = cx.open_window(size(px(width), px(700.0)), |_window, cx| {
+            EditorView::new_light(cx, "hello world from pilcrow")
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let editor = window.root(&mut vcx).expect("editor root");
+        let focus_handle = editor.read_with(&vcx, |editor, _| editor.focus_handle.clone());
+        vcx.update(|window, cx| focus_handle.focus(window, cx));
+        redraw(&mut vcx);
+
+        // Option on (default): centered, manual scale preserved, type scales with width.
+        let (eff_on, manual_on, h_on, page_on, bounds_on, caret_on, hit_x, hit_y) = editor
+            .read_with(&vcx, |editor, _| {
+                let bounds = editor.last_bounds.expect("bounds");
+                let page = editor.last_page.expect("page");
+                let line = &editor.last_lines[0];
+                (
+                    editor.effective_scale(),
+                    editor.scale(),
+                    line.h,
+                    page,
+                    bounds,
+                    editor.caret_rect().expect("caret").origin.x,
+                    line.bounds.left() + line.shaped.x_for_index(6),
+                    line.bounds.top() + px(5.0),
+                )
+            });
+        let right_on = (bounds_on.size.width / px(1.0)) - page_on.margin - page_on.column;
+        assert_eq!(manual_on, 1.0);
+        assert!(
+            (page_on.margin - right_on).abs() < 0.5,
+            "not centered with auto-scale on at {width}: L={}, R={right_on}",
+            page_on.margin
+        );
+        assert_eq!(
+            caret_on,
+            editor.read_with(&vcx, |e, _| e.page_left(bounds_on))
+        );
+        vcx.simulate_click(point(hit_x, hit_y), gpui::Modifiers::default());
+        assert_eq!(
+            editor.read_with(&vcx, |editor, _| editor.caret()),
+            6,
+            "hit test disagreed with scaled column at {width}"
+        );
+
+        // Typing at the same window width does not change effective_scale.
+        vcx.simulate_input("!");
+        assert_eq!(
+            editor.read_with(&vcx, |editor, _| editor.effective_scale()),
+            eff_on,
+            "typing altered effective_scale at {width}"
+        );
+
+        // Option off: reverts to manual scale (1.0) and stays centered.
+        vcx.update(|_window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_scale_text_with_window(false, cx)
+            });
+        });
+        redraw(&mut vcx);
+        let (eff_off, h_off, page_off, bounds_off) = editor.read_with(&vcx, |editor, _| {
+            (
+                editor.effective_scale(),
+                editor.last_lines[0].h,
+                editor.last_page.expect("page"),
+                editor.last_bounds.expect("bounds"),
+            )
+        });
+        let right_off = (bounds_off.size.width / px(1.0)) - page_off.margin - page_off.column;
+        assert_eq!(eff_off, 1.0);
+        assert!(
+            (page_off.margin - right_off).abs() < 0.5,
+            "not centered with auto-scale off at {width}: L={}, R={right_off}",
+            page_off.margin
+        );
+
+        // Manual scale combines multiplicatively when re-enabled.
+        if width == 1280.0 {
+            vcx.update(|_window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_scale(1.125, cx);
+                    editor.set_scale_text_with_window(true, cx);
+                });
+            });
+            redraw(&mut vcx);
+            let combined = editor.read_with(&vcx, |editor, _| editor.effective_scale());
+            assert!(
+                (combined - 1.125 * eff_on).abs() < 1e-4,
+                "expected 1.125 * {eff_on}, got {combined}"
+            );
+        }
+
+        scales_on.push(eff_on);
+        heights_on.push(h_on);
+        heights_off.push(h_off);
+    }
+
+    assert!(
+        scales_on[0] < scales_on[1] && scales_on[1] < scales_on[2] && scales_on[2] < scales_on[3]
+    );
+    assert!(
+        heights_on[0] < heights_on[1]
+            && heights_on[1] < heights_on[2]
+            && heights_on[2] < heights_on[3]
+    );
+    for h in &heights_off {
+        assert!((h - heights_off[0]).abs() < 0.01);
+    }
+}
+
+#[gpui::test]
 fn replace_document_undoable_restores_previous_text_on_undo(cx: &mut TestAppContext) {
     let (mut cx, editor) = editor_window(cx, "current draft");
     cx.update(|window, cx| {
@@ -3533,10 +3667,11 @@ fn incremental_rewrap_pulls_shortened_word_back_in_editor_view(cx: &mut TestAppC
     let (incremental, fresh) = cx.update(|window, cx| {
         let editor = editor.read(cx);
         let incremental = editor.layout.as_ref().expect("layout").lines().to_vec();
-        let mut layout = Layout::begin_at(
+        let mut layout = Layout::begin_at_scaled(
             &editor.blocks,
             editor.last_layout_width,
             editor.buffer.revision(),
+            editor.effective_scale(),
         );
         layout.extend(
             editor.buffer.text(),

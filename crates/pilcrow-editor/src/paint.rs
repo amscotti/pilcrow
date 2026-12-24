@@ -295,7 +295,13 @@ impl Element for FindFieldElement {
 impl EditorView {
     fn reading_page(&self, window: &Window) -> impl IntoElement {
         let window_width = window.viewport_size().width / px(1.0);
-        let width = responsive_page_for(window_width, self.measure_column(window)).column;
+        let scale = effective_scale_for(self.scale, window_width, self.scale_text_with_window);
+        let desired = if (scale - self.effective_scale).abs() < f32::EPSILON {
+            self.measure_column(window)
+        } else {
+            self.measure_column_for_scale(window, scale)
+        };
+        let width = responsive_page_for(window_width, desired).column;
         let blocks = self.cached_display_blocks();
         reading::page(
             &blocks,
@@ -303,7 +309,7 @@ impl EditorView {
             &self.focus_handle,
             &self.tokens,
             &self.reading_scroll,
-            self.scale,
+            scale,
         )
     }
 }
@@ -782,7 +788,7 @@ impl Element for ProseElement {
         let mut cache = cache.borrow_mut();
         if cache.revision != editor.buffer.revision()
             || cache.width != column
-            || cache.scale != editor.scale
+            || cache.scale != editor.effective_scale
             || cache.tokens != Some(editor.tokens)
             || cache.marked != editor.marked
             || cache.focus != focus
@@ -790,7 +796,7 @@ impl Element for ProseElement {
             cache.lines.clear();
             cache.revision = editor.buffer.revision();
             cache.width = column;
-            cache.scale = editor.scale;
+            cache.scale = editor.effective_scale;
             cache.tokens = Some(editor.tokens);
             cache.marked = editor.marked.clone();
             cache.focus = focus;
@@ -861,11 +867,11 @@ impl Element for ProseElement {
                         editor.marked.as_ref(),
                         focus,
                         &editor.tokens,
-                        editor.scale,
+                        editor.effective_scale,
                     );
                     let shaped = window.text_system().shape_line(
                         line_text,
-                        px(style::look_scaled(block, editor.scale).size),
+                        px(style::look_scaled(block, editor.effective_scale).size),
                         &runs,
                         None,
                     );

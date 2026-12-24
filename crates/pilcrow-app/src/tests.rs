@@ -1813,6 +1813,65 @@ fn the_window_publishes_its_document_path(cx: &mut TestAppContext) {
     assert_eq!(cx.document_path(), Some(path));
 }
 
+fn text_size_item_checked(cx: &mut TestAppContext, label: &str) -> bool {
+    cx.update(|cx| {
+        cx.get_menus()
+            .expect("menus")
+            .into_iter()
+            .find(|menu| menu.name == "View")
+            .and_then(|menu| {
+                menu.items.into_iter().find_map(|item| match item {
+                    gpui::MenuItem::Submenu(menu) if menu.name == "Text Size" => {
+                        menu.items.into_iter().find_map(|item| match item {
+                            gpui::MenuItem::Action { name, checked, .. } if name == label => {
+                                Some(checked)
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[gpui::test]
+fn scale_text_with_window_toggle_updates_editor_prefs_and_menu_checkmark(cx: &mut TestAppContext) {
+    let window = open_window(cx, "words", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    assert!(text_size_item_checked(&mut cx, "Scale with Window"));
+    assert!(cx.update(|_window, cx| prefs::current_for_test(cx).scale_text_with_window));
+    assert!(note.read_with(&cx, |note, cx| {
+        note.editor().read(cx).scale_text_with_window()
+    }));
+
+    cx.dispatch_action(TextSizeUp);
+    cx.dispatch_action(ToggleScaleTextWithWindow);
+    assert!(!text_size_item_checked(&mut cx, "Scale with Window"));
+    assert!(!cx.update(|_window, cx| prefs::current_for_test(cx).scale_text_with_window));
+    assert!(!note.read_with(&cx, |note, cx| {
+        note.editor().read(cx).scale_text_with_window()
+    }));
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).text_scale),
+        1.125
+    );
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).scale()),
+        1.125
+    );
+
+    cx.dispatch_action(ToggleScaleTextWithWindow);
+    assert!(text_size_item_checked(&mut cx, "Scale with Window"));
+    assert!(cx.update(|_window, cx| prefs::current_for_test(cx).scale_text_with_window));
+    assert!(note.read_with(&cx, |note, cx| {
+        note.editor().read(cx).scale_text_with_window()
+    }));
+}
+
 #[gpui::test]
 fn text_size_actions_persist_and_reach_the_editor(cx: &mut TestAppContext) {
     let window = open_window(cx, "words", None, None);

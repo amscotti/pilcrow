@@ -10,6 +10,47 @@ use crate::typography::HEAD;
 /// the full measured column.
 const WIDE_MIN_MARGIN: f32 = 72.0;
 
+/// Minimum and maximum window-width multipliers when scaling text with the
+/// window. Leaves headroom for manual `0.875..=1.375` stops inside
+/// `style::look_scaled`'s `0.75..=1.75` clamp.
+pub const WINDOW_SCALE_MIN: f32 = 0.90;
+pub const WINDOW_SCALE_MAX: f32 = 1.25;
+/// Window width (pt) at or below which the multiplier clamps to [`WINDOW_SCALE_MIN`].
+pub const WINDOW_SCALE_MIN_WIDTH: f32 = 800.0;
+/// Window width (pt) where the multiplier equals `1.0` (matches the default window width).
+pub const WINDOW_SCALE_BASE_WIDTH: f32 = 1000.0;
+/// Window width (pt) at or above which the multiplier clamps to [`WINDOW_SCALE_MAX`].
+pub const WINDOW_SCALE_MAX_WIDTH: f32 = 1500.0;
+
+/// Smooth window-width multiplier: linearly interpolates from
+/// [`WINDOW_SCALE_MIN`] (`0.90`) at `<= 800 pt`, through `1.0` at `1000 pt`,
+/// to [`WINDOW_SCALE_MAX`] (`1.25`) at `>= 1500 pt`.
+pub fn window_scale_for(window_width: f32) -> f32 {
+    if !window_width.is_finite() {
+        return 1.0;
+    }
+    let t = ((window_width - WINDOW_SCALE_MIN_WIDTH)
+        / (WINDOW_SCALE_MAX_WIDTH - WINDOW_SCALE_MIN_WIDTH))
+        .clamp(0.0, 1.0);
+    WINDOW_SCALE_MIN + (WINDOW_SCALE_MAX - WINDOW_SCALE_MIN) * t
+}
+
+/// Effective text scale combining the reader's manual stop with the optional
+/// window-width multiplier, clamped to `0.75..=1.75`.
+pub fn effective_scale_for(manual_scale: f32, window_width: f32, auto_scale: bool) -> f32 {
+    let manual = if manual_scale.is_finite() {
+        manual_scale.clamp(0.75, 1.75)
+    } else {
+        1.0
+    };
+    let factor = if auto_scale {
+        window_scale_for(window_width)
+    } else {
+        1.0
+    };
+    (manual * factor).clamp(0.75, 1.75)
+}
+
 /// The placed page within a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Page {
@@ -176,5 +217,39 @@ mod tests {
                 right_for(width, page)
             );
         }
+    }
+
+    #[test]
+    fn window_scale_ramps_smoothly_and_clamps() {
+        assert_eq!(window_scale_for(f32::NAN), 1.0);
+        assert_eq!(window_scale_for(560.0), WINDOW_SCALE_MIN);
+        assert_eq!(window_scale_for(800.0), WINDOW_SCALE_MIN);
+        assert!((window_scale_for(1000.0) - 1.0).abs() < 1e-6);
+        assert!((window_scale_for(1280.0) - 1.14).abs() < 1e-5);
+        assert_eq!(window_scale_for(1500.0), WINDOW_SCALE_MAX);
+        assert_eq!(window_scale_for(2560.0), WINDOW_SCALE_MAX);
+        assert!(window_scale_for(800.0) < window_scale_for(1000.0));
+        assert!(window_scale_for(1000.0) < window_scale_for(1280.0));
+        assert!(window_scale_for(1280.0) < window_scale_for(1500.0));
+    }
+
+    #[test]
+    fn effective_scale_combines_manual_and_window_predictably() {
+        // Off: exact manual scale at every width.
+        for width in [560.0, 1000.0, 1280.0, 2560.0] {
+            assert_eq!(effective_scale_for(1.125, width, false), 1.125);
+            assert_eq!(effective_scale_for(0.875, width, false), 0.875);
+        }
+        // On: multiplies manual stop by window factor.
+        assert!((effective_scale_for(1.0, 1000.0, true) - 1.0).abs() < 1e-6);
+        assert!((effective_scale_for(1.0, 1280.0, true) - 1.14).abs() < 1e-5);
+        assert!((effective_scale_for(1.125, 1280.0, true) - 1.125 * 1.14).abs() < 1e-5);
+        // All five manual stops fit inside `0.75..=1.75` without clipping.
+        assert!(effective_scale_for(0.875, 560.0, true) > 0.75);
+        assert!(effective_scale_for(1.375, 2560.0, true) < 1.75);
+        // Invalid inputs fall back safely.
+        assert_eq!(effective_scale_for(f32::NAN, 1280.0, false), 1.0);
+        assert_eq!(effective_scale_for(5.0, 2560.0, true), 1.75);
+        assert_eq!(effective_scale_for(0.1, 560.0, true), 0.75);
     }
 }
