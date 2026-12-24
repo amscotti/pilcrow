@@ -1,11 +1,14 @@
-//! Page geometry: a measured column, offset left by a width-dependent margin,
-//! under a fixed head.
+//! Page geometry: a measured column, horizontally centered under a fixed head.
 //!
 //! The column width itself is measured by the editor in the face it actually
 //! paints. This module owns the surrounding arithmetic so the caret, clicks
 //! and chrome all agree on where the page is.
 
 use crate::typography::HEAD;
+
+/// Minimum horizontal gutter on each side when the window is wide enough for
+/// the full measured column.
+const WIDE_MIN_MARGIN: f32 = 72.0;
 
 /// The placed page within a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,17 +21,17 @@ pub struct Page {
     pub column: f32,
 }
 
-/// The left margin: an offset that grows with the window, clamped so a narrow
-/// window keeps a readable gutter and a wide one does not push the page away.
-pub fn margin_for(window_width: f32) -> f32 {
-    (window_width * 0.17).clamp(72.0, 240.0)
+/// The horizontal margin that centers `column` in `window_width`, floored at
+/// [`WIDE_MIN_MARGIN`] so a narrow window keeps a readable gutter.
+pub fn margin_for(window_width: f32, column: f32) -> f32 {
+    ((window_width - column) * 0.5).max(WIDE_MIN_MARGIN)
 }
 
-/// Place a measured column in a window.
+/// Place a measured column centered in a window.
 pub fn page_for(window_width: f32, column: f32) -> Page {
     Page {
         head: HEAD,
-        margin: margin_for(window_width),
+        margin: margin_for(window_width, column),
         column,
     }
 }
@@ -40,11 +43,10 @@ pub fn right_for(window_width: f32, page: Page) -> f32 {
     window_width - page.margin - page.column
 }
 
-/// The smallest window width that leaves at least 32 pt to the right of the
-/// measured column (8 pt headroom above [`fits`]'s 24 pt floor) while keeping
-/// the plan's 720 pt minimum.
+/// The smallest window width that centers the full measured column with
+/// [`WIDE_MIN_MARGIN`] on each side while keeping the plan's 720 pt minimum.
 pub fn min_width_for(column: f32) -> f32 {
-    ((column + 32.0) / 0.83).max(720.0)
+    (column + WIDE_MIN_MARGIN * 2.0).max(720.0)
 }
 
 /// Whether the page has a real right gutter in this window.
@@ -52,16 +54,16 @@ pub fn fits(window_width: f32, page: Page) -> bool {
     right_for(window_width, page) >= 24.0
 }
 
-/// Place a column responsively inside `window_width`: preserves [`page_for`]
-/// whenever it fits comfortably, and narrows margins + column together on
-/// laptop split-screen widths so prose never clips past the right edge.
+/// Place a column centered inside `window_width`: preserves [`page_for`]
+/// whenever both side gutters meet [`WIDE_MIN_MARGIN`], and narrows margins
+/// and column symmetrically on split-screen widths so prose stays centered
+/// without clipping past either edge.
 pub fn responsive_page_for(window_width: f32, desired_column: f32) -> Page {
-    let default_page = page_for(window_width, desired_column);
-    if fits(window_width, default_page) {
-        return default_page;
-    }
-    let margin = (window_width * 0.08).clamp(24.0, 72.0);
-    let column = (window_width - margin * 2.0).max(120.0).min(desired_column);
+    let min_margin = (window_width * 0.08).clamp(24.0, WIDE_MIN_MARGIN);
+    let column = (window_width - min_margin * 2.0)
+        .max(120.0)
+        .min(desired_column);
+    let margin = ((window_width - column) * 0.5).max(0.0);
     Page {
         head: HEAD,
         margin,
@@ -85,8 +87,8 @@ mod tests {
             assert_eq!(page.head, 64.0, "head changed at {width}");
             assert_eq!(page.column, COLUMN, "column changed at {width}");
             assert!(
-                (72.0..=240.0).contains(&page.margin),
-                "margin {} out of range at {width}",
+                page.margin >= WIDE_MIN_MARGIN,
+                "margin {} fell below floor at {width}",
                 page.margin
             );
             assert!(page.column > 0.0, "empty column at {width}");
@@ -94,6 +96,12 @@ mod tests {
                 assert!(
                     fits(width, page),
                     "right gutter collapsed at legal width {width}"
+                );
+                assert!(
+                    (page.margin - right_for(width, page)).abs() < 1e-3,
+                    "column was not centered at {width}: left={}, right={}",
+                    page.margin,
+                    right_for(width, page)
                 );
             }
             if width == 720.0 {
@@ -110,43 +118,63 @@ mod tests {
         let min = min_width_for(COLUMN);
         let page = page_for(min, COLUMN);
         assert!(fits(min, page));
-        assert!(right_for(min, page) >= 24.0);
+        assert!(right_for(min, page) >= WIDE_MIN_MARGIN - 1e-3);
+        assert!((page.margin - right_for(min, page)).abs() < 1e-3);
     }
 
     #[test]
-    fn margin_only_grows_until_the_cap() {
-        assert_eq!(margin_for(0.0), 72.0);
-        assert_eq!(margin_for(720.0), 122.4);
-        assert_eq!(margin_for(1000.0), 170.0);
-        assert_eq!(margin_for(1600.0), 240.0);
-        assert_eq!(margin_for(4000.0), 240.0);
-        assert!(margin_for(800.0) < margin_for(1000.0));
+    fn margin_centers_column_with_a_floor() {
+        assert_eq!(margin_for(0.0, COLUMN), WIDE_MIN_MARGIN);
+        assert_eq!(margin_for(720.0, COLUMN), WIDE_MIN_MARGIN);
+        assert!((margin_for(1000.0, COLUMN) - (1000.0 - COLUMN) * 0.5).abs() < 1e-3);
+        assert!((margin_for(1280.0, COLUMN) - (1280.0 - COLUMN) * 0.5).abs() < 1e-3);
+        assert!((margin_for(1600.0, COLUMN) - (1600.0 - COLUMN) * 0.5).abs() < 1e-3);
+        assert!((margin_for(4000.0, COLUMN) - (4000.0 - COLUMN) * 0.5).abs() < 1e-3);
+        assert!(margin_for(800.0, COLUMN) < margin_for(1000.0, COLUMN));
     }
 
     #[test]
-    fn a_wide_window_leaves_the_column_where_it_is() {
+    fn a_wide_window_centers_the_column_without_stretching_it() {
         let narrow = page_for(1000.0, COLUMN);
         let wide = page_for(1600.0, COLUMN);
-        assert_eq!(narrow.column, wide.column);
-        assert!(right_for(1600.0, wide) > right_for(1000.0, narrow));
+        let ultra = page_for(2560.0, COLUMN);
+        assert_eq!(narrow.column, COLUMN);
+        assert_eq!(wide.column, COLUMN);
+        assert_eq!(ultra.column, COLUMN);
+        assert!(wide.margin > narrow.margin);
+        assert!(ultra.margin > wide.margin);
+        for (width, page) in [(1000.0, narrow), (1600.0, wide), (2560.0, ultra)] {
+            assert!(
+                (page.margin - right_for(width, page)).abs() < 1e-3,
+                "column drifted off center at {width}: left={}, right={}",
+                page.margin,
+                right_for(width, page)
+            );
+        }
     }
 
     #[test]
-    fn responsive_page_clamps_narrow_split_windows_without_changing_wide_ones() {
-        assert_eq!(responsive_page_for(900.0, COLUMN), page_for(900.0, COLUMN));
-        assert_eq!(
-            responsive_page_for(1600.0, COLUMN),
-            page_for(1600.0, COLUMN)
-        );
+    fn responsive_page_centers_across_narrow_transition_and_wide_widths() {
+        for width in [900.0, 1000.0, 1280.0, 1600.0, 2560.0] {
+            assert_eq!(responsive_page_for(width, COLUMN), page_for(width, COLUMN));
+        }
 
-        for width in [460.0, 600.0, 720.0] {
+        for width in [
+            460.0, 560.0, 600.0, 720.0, 740.0, 760.0, 800.0, 1000.0, 1280.0, 1600.0,
+        ] {
             let page = responsive_page_for(width, COLUMN);
             assert!(page.column <= COLUMN);
             assert!(
                 page.margin + page.column < width,
-                "column overflowed narrow width {width}: {page:?}"
+                "column overflowed width {width}: {page:?}"
             );
             assert!(right_for(width, page) >= 24.0);
+            assert!(
+                (page.margin - right_for(width, page)).abs() < 1e-3,
+                "column was not centered at {width}: left={}, right={}",
+                page.margin,
+                right_for(width, page)
+            );
         }
     }
 }

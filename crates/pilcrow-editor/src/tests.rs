@@ -3240,6 +3240,55 @@ fn narrow_window_clamps_column_width_and_wide_keeps_desired(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn wide_window_centers_editing_column_and_aligns_caret_and_hits(cx: &mut TestAppContext) {
+    cx.update(install_fonts);
+    cx.update(install_keybindings);
+    let window = cx.open_window(size(px(1600.0), px(700.0)), |_window, cx| {
+        EditorView::new_light(cx, "hello world")
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let editor = window.root(&mut cx).expect("editor root");
+    let focus_handle = editor.read_with(&cx, |editor, _| editor.focus_handle.clone());
+    cx.update(|window, cx| focus_handle.focus(window, cx));
+    redraw(&mut cx);
+
+    let (left_margin, right_margin, page_left, line_left, caret_x, hit_x, hit_y) = editor
+        .read_with(&cx, |editor, _| {
+            let bounds = editor.last_bounds.expect("page bounds");
+            let page = editor.last_page.expect("page geometry");
+            let line = &editor.last_lines[0];
+            let width = bounds.size.width / px(1.0);
+            let right_margin = width - page.margin - page.column;
+            (
+                page.margin,
+                right_margin,
+                editor.page_left(bounds),
+                line.bounds.left(),
+                editor.caret_rect().expect("caret rect").origin.x,
+                line.bounds.left() + line.shaped.x_for_index(3),
+                line.bounds.top() + px(5.0),
+            )
+        });
+    assert!(
+        left_margin > 240.0,
+        "wide window margin remained capped at {left_margin}"
+    );
+    assert!(
+        (left_margin - right_margin).abs() < 0.5,
+        "wide editing column was not centered: left={left_margin}, right={right_margin}"
+    );
+    assert_eq!(line_left, page_left);
+    assert_eq!(caret_x, page_left);
+
+    cx.simulate_click(point(hit_x, hit_y), gpui::Modifiers::default());
+    assert_eq!(
+        editor.read_with(&cx, |editor, _| editor.caret()),
+        3,
+        "hit testing did not agree with the centered column"
+    );
+}
+
+#[gpui::test]
 fn replace_document_undoable_restores_previous_text_on_undo(cx: &mut TestAppContext) {
     let (mut cx, editor) = editor_window(cx, "current draft");
     cx.update(|window, cx| {
