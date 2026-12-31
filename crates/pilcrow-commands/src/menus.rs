@@ -23,6 +23,16 @@ pub enum MenuAppearance {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTheme {
+    Pilcrow,
+    Paper,
+    Ink,
+    Sepia,
+    Forest,
+    Dusk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuFocus {
     Paragraph,
     Sentence,
@@ -30,6 +40,7 @@ pub enum MenuFocus {
 
 #[derive(Clone, Debug)]
 pub struct MenuOptions {
+    pub theme: Option<MenuTheme>,
     pub appearance: Option<MenuAppearance>,
     pub measure: Option<MenuMeasure>,
     pub high_contrast: bool,
@@ -46,6 +57,7 @@ pub struct MenuOptions {
 impl Default for MenuOptions {
     fn default() -> Self {
         Self {
+            theme: None,
             appearance: None,
             measure: None,
             high_contrast: false,
@@ -60,6 +72,11 @@ impl Default for MenuOptions {
 }
 
 impl MenuOptions {
+    pub fn with_theme(mut self, theme: MenuTheme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
     pub fn with_appearance(mut self, appearance: MenuAppearance) -> Self {
         self.appearance = Some(appearance);
         self
@@ -124,6 +141,7 @@ pub fn menus(options: &MenuOptions) -> [Menu; 6] {
             .map(|(label, path)| MenuItem::action(label.clone(), OpenRecent { path: path.clone() }))
             .collect()
     };
+    let theme_checked = |theme| options.theme == Some(theme);
     let checked = |mode| options.appearance == Some(mode);
     let measure_checked = |mode| options.measure == Some(mode);
 
@@ -219,6 +237,18 @@ pub fn menus(options: &MenuOptions) -> [Menu; 6] {
                 ]),
             ),
             MenuItem::separator(),
+            MenuItem::submenu(
+                Menu::new("Theme").items([
+                    MenuItem::action("Pilcrow", ThemePilcrow)
+                        .checked(theme_checked(MenuTheme::Pilcrow)),
+                    MenuItem::action("Paper", ThemePaper).checked(theme_checked(MenuTheme::Paper)),
+                    MenuItem::action("Ink", ThemeInk).checked(theme_checked(MenuTheme::Ink)),
+                    MenuItem::action("Sepia", ThemeSepia).checked(theme_checked(MenuTheme::Sepia)),
+                    MenuItem::action("Forest", ThemeForest)
+                        .checked(theme_checked(MenuTheme::Forest)),
+                    MenuItem::action("Dusk", ThemeDusk).checked(theme_checked(MenuTheme::Dusk)),
+                ]),
+            ),
             MenuItem::submenu(
                 Menu::new("Appearance").items([
                     MenuItem::action("Follow System", AppearanceAuto)

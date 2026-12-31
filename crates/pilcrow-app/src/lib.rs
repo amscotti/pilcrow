@@ -27,7 +27,9 @@ use gpui::{
 };
 use pilcrow_commands::app_actions::*;
 use pilcrow_commands::keymap::{self, Platform};
-use pilcrow_commands::menus::{self, MenuAppearance, MenuFocus, MenuMeasure, MenuOptions};
+use pilcrow_commands::menus::{
+    self, MenuAppearance, MenuFocus, MenuMeasure, MenuOptions, MenuTheme,
+};
 use pilcrow_core::{BlockKind, content_hash, export, scan_blocks};
 use pilcrow_editor::{EditorEvent, EditorView, FocusScope};
 use pilcrow_ui::theme::Tokens;
@@ -66,6 +68,7 @@ pub mod test_driver;
 #[derive(Clone, Copy, Debug)]
 struct Preferences {
     appearance: prefs::Appearance,
+    theme: prefs::Theme,
     text_scale: f32,
     measure: prefs::Measure,
     contrast: prefs::Contrast,
@@ -77,6 +80,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: prefs::Appearance::Auto,
+            theme: prefs::Theme::Pilcrow,
             text_scale: 1.0,
             measure: prefs::Measure::Standard,
             contrast: prefs::Contrast::Standard,
@@ -212,6 +216,7 @@ fn set_prefs(cx: &mut App, next: Preferences) {
     {
         let saved = prefs::Prefs {
             appearance: next.appearance,
+            theme: next.theme,
             text_scale: next.text_scale,
             measure: next.measure,
             contrast: next.contrast,
@@ -1437,6 +1442,37 @@ impl NoteWindow {
         self.sync_tokens(window, cx);
     }
 
+    fn set_theme_now(&mut self, theme: prefs::Theme, window: &Window, cx: &mut Context<Self>) {
+        let mut next = current_prefs(cx);
+        next.theme = theme;
+        set_prefs(cx, next);
+        self.sync_tokens(window, cx);
+    }
+
+    fn theme_pilcrow(&mut self, _: &ThemePilcrow, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Pilcrow, window, cx);
+    }
+
+    fn theme_paper(&mut self, _: &ThemePaper, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Paper, window, cx);
+    }
+
+    fn theme_ink(&mut self, _: &ThemeInk, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Ink, window, cx);
+    }
+
+    fn theme_sepia(&mut self, _: &ThemeSepia, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Sepia, window, cx);
+    }
+
+    fn theme_forest(&mut self, _: &ThemeForest, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Forest, window, cx);
+    }
+
+    fn theme_dusk(&mut self, _: &ThemeDusk, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_now(prefs::Theme::Dusk, window, cx);
+    }
+
     fn appearance_auto(&mut self, _: &AppearanceAuto, window: &mut Window, cx: &mut Context<Self>) {
         self.set_appearance_now(prefs::Appearance::Auto, window, cx);
     }
@@ -1817,6 +1853,7 @@ impl NoteWindow {
         let want = prefs::tokens(
             prefs::Prefs {
                 appearance: prefs_now.appearance,
+                theme: prefs_now.theme,
                 text_scale: prefs_now.text_scale,
                 measure: prefs_now.measure,
                 contrast: prefs_now.contrast,
@@ -2113,6 +2150,12 @@ impl Render for NoteWindow {
             .on_action(cx.listener(Self::appearance_auto))
             .on_action(cx.listener(Self::appearance_light))
             .on_action(cx.listener(Self::appearance_dark))
+            .on_action(cx.listener(Self::theme_pilcrow))
+            .on_action(cx.listener(Self::theme_paper))
+            .on_action(cx.listener(Self::theme_ink))
+            .on_action(cx.listener(Self::theme_sepia))
+            .on_action(cx.listener(Self::theme_forest))
+            .on_action(cx.listener(Self::theme_dusk))
             .on_action(cx.listener(Self::toggle_high_contrast))
             .on_action(cx.listener(Self::toggle_spellcheck))
             .on_action(cx.listener(Self::toggle_scale_text_with_window))
@@ -3178,6 +3221,7 @@ fn open_note_window_framed(
         let tokens = prefs::tokens(
             prefs::Prefs {
                 appearance: page.appearance,
+                theme: page.theme,
                 text_scale: page.text_scale,
                 measure: page.measure,
                 contrast: page.contrast,
@@ -3464,6 +3508,14 @@ fn appearance_icon_svg(appearance: prefs::Appearance) -> &'static [u8] {
 }
 
 pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
+    let theme = match current_prefs(cx).theme {
+        prefs::Theme::Pilcrow => MenuTheme::Pilcrow,
+        prefs::Theme::Paper => MenuTheme::Paper,
+        prefs::Theme::Ink => MenuTheme::Ink,
+        prefs::Theme::Sepia => MenuTheme::Sepia,
+        prefs::Theme::Forest => MenuTheme::Forest,
+        prefs::Theme::Dusk => MenuTheme::Dusk,
+    };
     let appearance = match current_prefs(cx).appearance {
         prefs::Appearance::Auto => MenuAppearance::Auto,
         prefs::Appearance::Light => MenuAppearance::Light,
@@ -3479,6 +3531,7 @@ pub(crate) fn menu_options_for(cx: &App) -> MenuOptions {
         .copied()
         .unwrap_or_default();
     MenuOptions::default()
+        .with_theme(theme)
         .with_appearance(appearance)
         .with_measure(measure)
         .with_high_contrast(current_prefs(cx).contrast == prefs::Contrast::High)
@@ -3540,6 +3593,7 @@ pub fn install(cx: &mut App) {
     let loaded = prefs::Prefs::with_env_override(prefs::Prefs::default());
     cx.set_global(Preferences {
         appearance: loaded.appearance,
+        theme: loaded.theme,
         text_scale: loaded.text_scale.clamp(0.75, 1.75),
         measure: loaded.measure,
         contrast: loaded.contrast,
@@ -3566,6 +3620,7 @@ pub fn install(cx: &mut App) {
             let prefs = current_prefs(cx);
             let saved = prefs::Prefs {
                 appearance: prefs.appearance,
+                theme: prefs.theme,
                 text_scale: prefs.text_scale,
                 measure: prefs.measure,
                 contrast: prefs.contrast,
