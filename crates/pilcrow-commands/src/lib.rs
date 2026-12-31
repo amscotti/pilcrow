@@ -11,7 +11,7 @@ pub mod menus;
 pub use app_actions::*;
 pub use editor_actions::*;
 pub use keymap::{Platform, install_app_keybindings_for, install_editor_keybindings_for};
-pub use menus::{MenuAppearance, MenuFocus, MenuMeasure, MenuOptions, menus};
+pub use menus::{MenuAppearance, MenuFocus, MenuMeasure, MenuOptions, MenuTheme, menus};
 
 #[cfg(test)]
 mod tests {

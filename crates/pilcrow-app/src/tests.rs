@@ -1178,6 +1178,134 @@ fn appearance_item_checked(cx: &mut TestAppContext, label: &str) -> bool {
     })
 }
 
+fn theme_item_checked(cx: &mut TestAppContext, label: &str) -> bool {
+    cx.update(|cx| {
+        cx.get_menus()
+            .expect("menus")
+            .into_iter()
+            .find(|menu| menu.name == "View")
+            .and_then(|menu| {
+                menu.items.into_iter().find_map(|item| match item {
+                    gpui::MenuItem::Submenu(menu) if menu.name == "Theme" => {
+                        menu.items.into_iter().find_map(|item| match item {
+                            gpui::MenuItem::Action { name, checked, .. } if name == label => {
+                                Some(checked)
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[gpui::test]
+fn theme_and_appearance_are_orthogonal_and_menu_is_checked(cx: &mut TestAppContext) {
+    let window = open_window(cx, "hello", None, None);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let note = window.root(&mut cx).expect("note root");
+
+    // Verify Theme submenu sits directly next to Appearance under View.
+    let view_submenus = cx.update(|_window, cx| {
+        cx.get_menus()
+            .expect("menus")
+            .into_iter()
+            .find(|menu| menu.name == "View")
+            .expect("View menu")
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Submenu(menu) => Some(menu.name.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let theme_idx = view_submenus
+        .iter()
+        .position(|name| name == "Theme")
+        .expect("Theme submenu under View");
+    let appearance_idx = view_submenus
+        .iter()
+        .position(|name| name == "Appearance")
+        .expect("Appearance submenu under View");
+    assert_eq!(
+        theme_idx.abs_diff(appearance_idx),
+        1,
+        "Theme should sit next to Appearance under View: {view_submenus:?}"
+    );
+    assert!(theme_item_checked(&mut cx, "Pilcrow"));
+
+    // Pick Dark first, then switch themes: appearance stays Dark.
+    cx.dispatch_action(AppearanceDark);
+    cx.dispatch_action(ThemeSepia);
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).appearance),
+        prefs::Appearance::Dark
+    );
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).theme),
+        prefs::Theme::Sepia
+    );
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::sepia_dark()
+    );
+    assert!(theme_item_checked(&mut cx, "Sepia"));
+    assert!(!theme_item_checked(&mut cx, "Pilcrow"));
+
+    // Switch back to Light: theme stays Sepia.
+    cx.dispatch_action(AppearanceLight);
+    assert_eq!(
+        cx.update(|_window, cx| prefs::current_for_test(cx).theme),
+        prefs::Theme::Sepia
+    );
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::sepia_light()
+    );
+
+    // High contrast overrides the chosen theme, and turning it off restores it.
+    cx.dispatch_action(ToggleHighContrast);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::light_high_contrast()
+    );
+    cx.dispatch_action(ToggleHighContrast);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::sepia_light()
+    );
+
+    // Switching across the remaining themes resolves the matching light tokens.
+    cx.dispatch_action(ThemePaper);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::paper_light()
+    );
+    cx.dispatch_action(ThemeInk);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::ink_light()
+    );
+    cx.dispatch_action(ThemeForest);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::forest_light()
+    );
+    cx.dispatch_action(ThemeDusk);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::dusk_light()
+    );
+    cx.dispatch_action(ThemePilcrow);
+    assert_eq!(
+        note.read_with(&cx, |note, cx| note.editor().read(cx).tokens()),
+        pilcrow_ui::theme::light()
+    );
+}
+
 #[gpui::test]
 fn appearance_menu_checkmarks_follow_the_choice(cx: &mut TestAppContext) {
     let window = open_window(cx, "hello", None, None);

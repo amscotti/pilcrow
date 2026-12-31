@@ -12,6 +12,48 @@ use serde::{Deserialize, Serialize};
 
 use pilcrow_ui::theme::Tokens;
 
+/// The named palette family. Orthogonal to [`Appearance`], which chooses
+/// whether the light or dark version of the active theme is painted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Pilcrow,
+    Paper,
+    Ink,
+    Sepia,
+    Forest,
+    Dusk,
+}
+
+impl Theme {
+    pub fn label(self) -> &'static str {
+        self.to_ui().label()
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match pilcrow_ui::theme::Theme::parse(value)? {
+            pilcrow_ui::theme::Theme::Pilcrow => Some(Self::Pilcrow),
+            pilcrow_ui::theme::Theme::Paper => Some(Self::Paper),
+            pilcrow_ui::theme::Theme::Ink => Some(Self::Ink),
+            pilcrow_ui::theme::Theme::Sepia => Some(Self::Sepia),
+            pilcrow_ui::theme::Theme::Forest => Some(Self::Forest),
+            pilcrow_ui::theme::Theme::Dusk => Some(Self::Dusk),
+        }
+    }
+
+    pub fn to_ui(self) -> pilcrow_ui::theme::Theme {
+        match self {
+            Self::Pilcrow => pilcrow_ui::theme::Theme::Pilcrow,
+            Self::Paper => pilcrow_ui::theme::Theme::Paper,
+            Self::Ink => pilcrow_ui::theme::Theme::Ink,
+            Self::Sepia => pilcrow_ui::theme::Theme::Sepia,
+            Self::Forest => pilcrow_ui::theme::Theme::Forest,
+            Self::Dusk => pilcrow_ui::theme::Theme::Dusk,
+        }
+    }
+}
+
 /// How the page chooses light or dark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +150,8 @@ impl Contrast {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Prefs {
     pub appearance: Appearance,
+    #[serde(default)]
+    pub theme: Theme,
     /// Body scale, clamped to the five supported stops at use time.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
@@ -125,6 +169,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             appearance: Appearance::Auto,
+            theme: Theme::Pilcrow,
             text_scale: default_text_scale(),
             measure: Measure::default(),
             contrast: Contrast::default(),
@@ -268,6 +313,7 @@ pub fn current_for_test(cx: &gpui::App) -> Prefs {
     let prefs = crate::current_prefs(cx);
     Prefs {
         appearance: prefs.appearance,
+        theme: prefs.theme,
         text_scale: prefs.text_scale,
         measure: prefs.measure,
         contrast: prefs.contrast,
@@ -286,11 +332,10 @@ pub fn tokens(prefs: Prefs, appearance: gpui::WindowAppearance) -> Tokens {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ),
     };
-    match (dark, prefs.contrast) {
-        (false, Contrast::Standard) => pilcrow_ui::theme::light(),
-        (true, Contrast::Standard) => pilcrow_ui::theme::dark(),
-        (false, Contrast::High) => pilcrow_ui::theme::light_high_contrast(),
-        (true, Contrast::High) => pilcrow_ui::theme::dark_high_contrast(),
+    match prefs.contrast {
+        Contrast::High if dark => pilcrow_ui::theme::dark_high_contrast(),
+        Contrast::High => pilcrow_ui::theme::light_high_contrast(),
+        Contrast::Standard => prefs.theme.to_ui().tokens(dark),
     }
 }
 
@@ -377,6 +422,7 @@ mod tests {
         let path = dir.0.join("settings.json");
         let prefs = Prefs {
             appearance: Appearance::Dark,
+            theme: Theme::Forest,
             text_scale: 1.25,
             measure: Measure::Wide,
             contrast: Contrast::High,
@@ -386,10 +432,11 @@ mod tests {
         save_to(&path, prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
 
-        // Older settings files without `spellcheck` or `scale_text_with_window` keep both enabled.
+        // Older settings files without `theme`, `spellcheck`, or `scale_text_with_window` keep defaults.
         std::fs::write(&path, r#"{"appearance":"dark"}"#).expect("legacy");
         let legacy = load_from(&path);
         assert_eq!(legacy.appearance, Appearance::Dark);
+        assert_eq!(legacy.theme, Theme::Pilcrow);
         assert!(legacy.spellcheck);
         assert!(legacy.scale_text_with_window);
 
@@ -402,6 +449,7 @@ mod tests {
     fn auto_follows_the_window_appearance_and_explicit_wins() {
         let auto = Prefs {
             appearance: Appearance::Auto,
+            theme: Theme::Pilcrow,
             text_scale: 1.0,
             measure: Measure::Standard,
             contrast: Contrast::Standard,
@@ -418,6 +466,7 @@ mod tests {
         );
         let light = Prefs {
             appearance: Appearance::Light,
+            theme: Theme::Pilcrow,
             text_scale: 1.0,
             measure: Measure::Standard,
             contrast: Contrast::Standard,
@@ -429,7 +478,27 @@ mod tests {
             pilcrow_ui::theme::light().paper
         );
 
+        let sepia_light = Prefs {
+            theme: Theme::Sepia,
+            appearance: Appearance::Light,
+            ..auto
+        };
+        let sepia_dark = Prefs {
+            theme: Theme::Sepia,
+            appearance: Appearance::Dark,
+            ..auto
+        };
+        assert_eq!(
+            tokens(sepia_light, gpui::WindowAppearance::Dark),
+            pilcrow_ui::theme::sepia_light()
+        );
+        assert_eq!(
+            tokens(sepia_dark, gpui::WindowAppearance::Light),
+            pilcrow_ui::theme::sepia_dark()
+        );
+
         let high = Prefs {
+            theme: Theme::Forest,
             contrast: Contrast::High,
             ..auto
         };
@@ -441,6 +510,8 @@ mod tests {
             tokens(high, gpui::WindowAppearance::Dark),
             pilcrow_ui::theme::dark_high_contrast()
         );
+        assert_eq!(Theme::parse("SEPIA"), Some(Theme::Sepia));
+        assert_eq!(Theme::parse("unknown"), None);
         assert_eq!(Contrast::parse("HIGH"), Some(Contrast::High));
         assert_eq!(Contrast::parse("standard"), Some(Contrast::Standard));
         assert_eq!(Contrast::parse("more"), None);
